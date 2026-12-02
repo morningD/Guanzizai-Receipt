@@ -172,7 +172,7 @@ async function runCodexCli(args: string[], timeout: number, promptFromStdin = ""
       : args;
     const start = async () => {
       const executable = await resolveCodexExecutable();
-      return spawn(executable, isolatedArgs, { cwd: workingDirectory, env: scoped ? workspaceCliEnvironment(scoped) : { ...process.env, CODEX_HOME: codexHome }, stdio: ["pipe", "pipe", "pipe"] });
+      return spawn(executable, isolatedArgs, { cwd: workingDirectory, env: scoped ? workspaceCliEnvironment(scoped) : { ...process.env, CODEX_HOME: codexHome }, stdio: [promptFromStdin ? "pipe" : "ignore", "pipe", "pipe"] });
     };
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
@@ -195,6 +195,7 @@ async function runCodexCli(args: string[], timeout: number, promptFromStdin = ""
     }, timeout);
     void start().then((started) => {
       child = started;
+      started.stdin?.on("error", (error) => finish(() => reject(new Error(`Codex CLI 输入失败：${(error as NodeJS.ErrnoException).code ?? "未知错误"}`))));
       started.stdin?.end(promptFromStdin);
       started.stdout?.on("data", (chunk: Buffer) => {
         stdout.push(chunk);
