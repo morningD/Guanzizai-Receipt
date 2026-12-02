@@ -22,6 +22,7 @@ try {
 let unlockData;
 try {
   const settings = await readDataSettings(root);
+  const startupEvents = [];
   const initial = settings.directory ?? receiptDataRoot();
   checkedUpdateRoot(root, initial);
   unlockData = await lockDataDirectory(initial);
@@ -29,14 +30,21 @@ try {
     unlockData();
     unlockData = unlockNext;
   });
+  if (settings.pending) {
+    const last = (await readDataSettings(root)).last;
+    if (last?.id === settings.pending.id && ["use", "migrate", "backup", "restore"].includes(last.action) && ["completed", "failed"].includes(last.status)) {
+      startupEvents.push({ scope: "data-library", event: `${last.action}.${last.status}`, operationId: last.id });
+    }
+  }
   try {
-    if (await applyPreparedUpdate(root, active)) console.log("已启用新版程序。");
+    if (await applyPreparedUpdate(root, active)) { startupEvents.push({ scope: "update", event: "applied" }); console.log("已启用新版程序。"); }
   } catch (error) {
+    startupEvents.push({ scope: "update", event: "failed" });
     console.error("更新未完成：", error.message);
   }
   const app = path.join(root, appDirectory, "dist", "server", "standalone.js");
   const worker = spawn(process.execPath, [app, ...process.argv.slice(2)], {
-    env: { ...process.env, RECEIPT_INSTALL_ROOT: root, RECEIPT_DATA_ROOT: active, RECEIPT_DATA_LIBRARY: "1" },
+    env: { ...process.env, RECEIPT_INSTALL_ROOT: root, RECEIPT_DATA_ROOT: active, RECEIPT_DATA_LIBRARY: "1", RECEIPT_STARTUP_EVENTS: JSON.stringify(startupEvents) },
     stdio: "inherit",
   });
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => worker.kill(signal));

@@ -24,7 +24,6 @@ import {
   ScrollText,
   Search,
   Send,
-  Settings,
   Sparkles,
   Trash2,
   Upload,
@@ -37,6 +36,8 @@ import { ErrorBoundary } from "./ErrorBoundary";
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { requirementKey, useReceiptStore } from "./store";
 import { appLog } from "./console-log";
+import { currentWorkspaceId, workspacePath, workspaceStorageKey } from "./workspace-client";
+import { WorkspaceSwitcher } from "./WorkspaceSwitcher";
 import { subscribeTrace, traceEntriesAfter, getTraceVersion } from "./trace";
 import { FINANCE_ATTACHMENT_LIMIT, shouldPrioritizeIncomplete, sortIncompleteFirst } from "./reimbursement-policy";
 import { classifiedFileAlsoMatches } from "./classification-rules";
@@ -50,7 +51,11 @@ import { createUserProfile, loadActiveUserProfileId, loadUserProfiles, saveActiv
 import { orderMemberships } from "./membership-order";
 import { chooseReceiptPair, resolveWorkflow } from "./workflow";
 import { allTreasuryBillsPosted, archivedApplicationTotal, canArchivePostedLine, isArchiveLocked, lineBillNos, lineTreasuryBills, refreshTreasuryStatus, restoreArchiveDestination, treasuryProgress } from "./treasury-sync";
-import { emptyDelivery } from "./first-run";
+import { applyAutomaticCollegePreset, normalizeUserSettings, resolveDelivery, type UserSettings } from "./settings";
+import { loadSettings, saveSettings } from "./settings-client";
+import { goodsNameFromFilename } from "./import-naming";
+import { DeliverySettingsForm } from "./SettingsPanels";
+import { DataLibraryPanel, useDataLibrary } from "./DataLibraryPanel";
 import { ReleaseNotesDialog } from "./ReleaseNotesDialog";
 import { TreasuryDetailDialog } from "./TreasuryDetailDialog";
 import { MaterialSearchDialog } from "./MaterialSearchDialog";
@@ -64,18 +69,7 @@ import { laborMonthKey, newLaborMember, type LaborMember } from "./labor";
 import type { ClassificationAssignment, ElabBillRecord, ExpenseLine, LineDelivery, ReceiptMeta, ReceiptRecord, Requirement, RequirementGroup, ViewId } from "./types";
 
 /** 上次递交使用的投递参数（全局记忆，作为下一次预填默认）。 */
-const DiagnosticsDialog = lazy(() => import("./DiagnosticsDialog"));
-const LAST_DELIVERY_KEY = "guanzizai:last-delivery:v2";
-function readLastDelivery(firstRunDelivery?: LineDelivery): LineDelivery {
-  try {
-    const raw = localStorage.getItem(LAST_DELIVERY_KEY);
-    if (raw) return JSON.parse(raw) as LineDelivery;
-  } catch { /* 忽略坏数据 */ }
-  return firstRunDelivery ?? emptyDelivery;
-}
-function rememberLastDelivery(delivery: LineDelivery) {
-  try { localStorage.setItem(LAST_DELIVERY_KEY, JSON.stringify(delivery)); } catch { /* 存储不可用 */ }
-}
+const LogHistoryDialog = lazy(() => import("./LogHistoryDialog"));
 
 const VIEWS: { id: ViewId; label: string }[] = [
   { id: "active", label: "进行中" },
@@ -86,10 +80,11 @@ const ProcessGuideDialog = lazy(async () => ({ default: (await import("./Process
 const RuleLibraryDialog = lazy(async () => ({ default: (await import("./RuleLibraryDialog")).RuleLibraryDialog }));
 
 const ACCEPTED_FILES = ".pdf,.ofd,.jpg,.jpeg,.png,.doc,.docx,.xlsx,.pptx,.txt";
-const AI_SETTINGS_KEY = "guanzizai-receipt-ai-settings:v1";
-const AI_BACKEND_TEST_KEY = "guanzizai-receipt-ai-backend-test:v1";
-const TRAFFIC_NOTE_JOBS_KEY = "guanzizai-receipt-traffic-note-jobs:v1";
-const CLASSIFICATION_JOBS_KEY = "guanzizai-receipt-classification-jobs:v1";
+const AI_SETTINGS_KEY = workspaceStorageKey("guanzizai-receipt-ai-settings:v1");
+const AI_SETTINGS_NOTIFY_KEY = "guanzizai-receipt-ai-settings-changed:v1";
+const AI_BACKEND_TEST_KEY = workspaceStorageKey("guanzizai-receipt-ai-backend-test:v1");
+const TRAFFIC_NOTE_JOBS_KEY = workspaceStorageKey("guanzizai-receipt-traffic-note-jobs:v1");
+const CLASSIFICATION_JOBS_KEY = workspaceStorageKey("guanzizai-receipt-classification-jobs:v1");
 /** CUPS 可直接打印的格式；docx/ofd 需先导出 PDF 再打印。 */
 const PRINTABLE_EXTS = new Set(["pdf", "jpg", "jpeg", "png"]);
 type AiBackend = "off" | "api" | "codex" | "opencode";
@@ -187,7 +182,7 @@ interface OnlineJobState {
 }
 
 /** 线上递交任务本地持久化：页面刷新（dev 重启/HMR/切标签）后恢复悬浮层与轮询——后端任务仍在跑，状态从 status API 续上。 */
-const ONLINE_JOB_KEY = "guanzizai.onlineJob";
+const ONLINE_JOB_KEY = workspaceStorageKey("guanzizai.onlineJob");
 function loadOnlineJob(): OnlineJobState | null {
   try {
     const raw = localStorage.getItem(ONLINE_JOB_KEY);
@@ -797,13 +792,18 @@ function LaborDialog({ onClose, showNotice }: { onClose: () => void; showNotice:
   </div>;
 }
 
-function AiSettingsDialog({ settings, onClose, onSave, onTestSuccess }: { settings: AiSettings; onClose: () => void; onSave: (settings: AiSettings, apiKey: string) => Promise<void>; onTestSuccess: (test: AiBackendTest) => void }) {
+function AiSettingsDialog({ settings, onClose, onSave, onTestSuccess }: { settings: AiSettings; onClose: () => void; onSave: (settings: AiSettings, apiKey: string, share: boolean, wasShared: boolean) => Promise<void>; onTestSuccess: (test: AiBackendTest) => void }) {
   const [backend, setBackend] = useState<AiBackend>(settings.backend);
   const [model, setModel] = useState(settings.model);
   const [baseUrl, setBaseUrl] = useState(settings.apiBaseUrl);
   const [apiKey, setApiKey] = useState("");
   const [cliVersion, setCliVersion] = useState("");
   const [opencodeVersion, setOpencodeVersion] = useState("");
+  const [shareAi, setShareAi] = useState(false);
+  const [wasShared, setWasShared] = useState(false);
+  const [sharingLoaded, setSharingLoaded] = useState(false);
+  const [opencodePaths, setOpencodePaths] = useState<{ config: string; data: string; state: string; cache: string; work: string; platform: string } | null>(null);
+  const [codexAccount, setCodexAccount] = useState<{ codexHome: string; codexConfigured: boolean; platform: string } | null>(null);
   const [apiKeyConfigured, setApiKeyConfigured] = useState(false);
   const [modelCache, setModelCache] = useState(() => loadCachedAiModels());
   const [modelsLoading, setModelsLoading] = useState(false);
@@ -814,12 +814,20 @@ function AiSettingsDialog({ settings, onClose, onSave, onTestSuccess }: { settin
   const [error, setError] = useState("");
 
   useEffect(() => {
+    fetch("/api/workspaces").then(async (response) => {
+      if (!response.ok) throw new Error("无法读取共享设置");
+      const result = await response.json() as { sharing?: { aiOwnerId?: string | null } };
+      const shared = Boolean(result.sharing?.aiOwnerId);
+      setShareAi(shared); setWasShared(shared); setSharingLoaded(true);
+    }).catch(() => setError("无法读取 AI 共享设置，请稍后重试"));
     fetch("/api/ai-backend-status").then(async (response) => {
       if (!response.ok) return;
-      const status = (await response.json()) as { cliVersion?: string; opencodeVersion?: string; apiKeyConfigured?: boolean };
+      const status = (await response.json()) as { cliVersion?: string; opencodeVersion?: string; apiKeyConfigured?: boolean; codexHome?: string; codexConfigured?: boolean; platform?: string; opencodePaths?: { config: string; data: string; state: string; cache: string; work: string } };
       setCliVersion(status.cliVersion ?? "");
       setOpencodeVersion(status.opencodeVersion ?? "");
+      if (status.opencodePaths) setOpencodePaths({ ...status.opencodePaths, platform: status.platform ?? "" });
       setApiKeyConfigured(Boolean(status.apiKeyConfigured));
+      if (status.codexHome) setCodexAccount({ codexHome: status.codexHome, codexConfigured: Boolean(status.codexConfigured), platform: status.platform ?? "" });
     }).catch(() => undefined);
   }, []);
 
@@ -857,7 +865,7 @@ function AiSettingsDialog({ settings, onClose, onSave, onTestSuccess }: { settin
   const save = async () => {
     setSaving(true);
     setError("");
-    try { await onSave({ backend, model: model.trim(), apiBaseUrl: backend === "api" ? baseUrl.trim().replace(/\/+$/, "") : "" }, apiKey.trim()); onClose(); } catch (saveError) { setError(saveError instanceof Error ? saveError.message : "保存失败"); } finally { setSaving(false); }
+    try { if (!sharingLoaded) throw new Error("共享设置尚未加载"); await onSave({ backend, model: model.trim(), apiBaseUrl: backend === "api" ? baseUrl.trim().replace(/\/+$/, "") : "" }, apiKey.trim(), shareAi, wasShared); onClose(); } catch (saveError) { setError(saveError instanceof Error ? saveError.message : "保存失败"); } finally { setSaving(false); }
   };
   const testBackend = async () => {
     setTesting(true); setError(""); setTestResult(""); setTestProgress({ stages: [], cases: [] });
@@ -918,9 +926,14 @@ function AiSettingsDialog({ settings, onClose, onSave, onTestSuccess }: { settin
       {backend === "api" && <label>API 端点（OpenAI 兼容）<input type="url" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="留空按 Key 前缀自动识别（OpenAI / 智谱）" list="api-base-url-presets" autoComplete="off" /><datalist id="api-base-url-presets">{API_BASE_URL_PRESETS.map((preset) => <option key={preset} value={preset} />)}</datalist></label>}
       {backend !== "off" && <div className="model-field"><label>模型<select value={model} disabled={modelsLoading} onChange={(event) => setModel(event.target.value)}>{!modelOptions.some((option) => option.value === model) && <option value={model}>{model}</option>}{modelOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label><button type="button" className="quiet-button model-refresh" disabled={modelsLoading} onClick={() => void refreshModels()}>{modelsLoading ? "获取中" : "获取列表"}</button></div>}
       {backend === "codex" && <p className="backend-status">{cliVersion ? `已检测到 ${cliVersion}；点击“获取列表”将读取 Codex 当前模型目录，失败时保留上次缓存。` : "未检测到可用的 Codex CLI"}</p>}
-      {backend === "opencode" && <p className="backend-status">{opencodeVersion ? `已检测到 opencode ${opencodeVersion}；复用 ~/.config/opencode 的模型与凭证，点击“获取列表”读取已配置 provider 的模型。票据图片识别请选择带视觉能力的模型（如 zhipuai-coding-plan/glm-4.6v）。` : "未检测到可用的 opencode CLI"}</p>}
+      {backend === "codex" && codexAccount && <p className="backend-status">{codexAccount.codexConfigured ? (shareAi ? "共享 AI 已配置 Codex 登录。" : "当前用户已配置独立的 Codex 登录。") : <>请在终端运行以下命令，为当前用户登录：<br /><code>{codexAccount.platform === "win32" ? `$env:CODEX_HOME = '${codexAccount.codexHome.replace(/'/g, "''")}'; codex login` : `CODEX_HOME='${codexAccount.codexHome.replace(/'/g, "'\\''")}' codex login`}</code></>}</p>}
+      {backend === "opencode" && <p className="backend-status">{currentWorkspaceId ? (opencodeVersion ? `已检测到 ${opencodeVersion}；多用户模式需要 OpenCode 2.x，模型和登录信息按当前共享设置保存。` : "未检测到可用的 OpenCode CLI。") : opencodeVersion ? `已检测到 opencode ${opencodeVersion}；复用 ~/.config/opencode 的模型与凭证，点击“获取列表”读取已配置 provider 的模型。票据图片识别请选择带视觉能力的模型（如 zhipuai-coding-plan/glm-4.6v）。` : "未检测到可用的 opencode CLI"}</p>}
+      {backend === "opencode" && opencodePaths && <p className="backend-status">请在终端运行以下命令，为当前用户登录：<br /><code>{opencodePaths.platform === "win32" ? `${Object.entries({ XDG_CONFIG_HOME: opencodePaths.config, XDG_DATA_HOME: opencodePaths.data, XDG_STATE_HOME: opencodePaths.state, XDG_CACHE_HOME: opencodePaths.cache }).map(([key, value]) => `$env:${key} = '${value.replace(/'/g, "''")}'`).join("; ")}; $env:OPENCODE_DISABLE_PROJECT_CONFIG = '1'; opencode auth login --standalone` : `env ${Object.entries({ XDG_CONFIG_HOME: opencodePaths.config, XDG_DATA_HOME: opencodePaths.data, XDG_STATE_HOME: opencodePaths.state, XDG_CACHE_HOME: opencodePaths.cache }).map(([key, value]) => `${key}='${value.replace(/'/g, "'\\''")}'`).join(" ")} OPENCODE_DISABLE_PROJECT_CONFIG=1 opencode auth login --standalone`}</code></p>}
       {backend === "api" && <p className="backend-status">密钥保存在本机的系统加密存储；可接入 OpenAI 兼容服务商（OpenAI、智谱、DeepSeek、Moonshot、本地 Ollama 等）。</p>}
-      {backend !== "off" && <button type="button" className="quiet-button backend-test" disabled={testing} onClick={() => void testBackend()}>{testing ? "测试中…" : "测试当前配置"}</button>}
+      <div className="backend-actions">
+        {backend !== "off" && <button type="button" className="quiet-button backend-test" disabled={testing} onClick={() => void testBackend()}>{testing ? "测试中…" : "测试当前配置"}</button>}
+        <label className="backend-sharing"><input type="checkbox" checked={shareAi} disabled={!sharingLoaded} onChange={(event) => setShareAi(event.target.checked)} />将 AI 后端配置用于所有用户</label>
+      </div>
       {(testing || testProgress.stages.length > 0) && <div className="backend-progress">
         <div className="progress-stages">
           {[["connectivity", "连通性"], ["vision", "视觉能力"], ["business", "业务准确率"]].map(([key, label]) => {
@@ -959,19 +972,30 @@ function AiSettingsDialog({ settings, onClose, onSave, onTestSuccess }: { settin
 
 type ProfileTab = "identity" | "invoice" | "membership" | "systems";
 
-function UserProfilesDialog({ profiles, activeId, onClose, onCreate, onEdit }: { profiles: UserProfileRecord[]; activeId: string; onClose: () => void; onCreate: () => void; onEdit: (id: string) => void }) {
+function UserProfilesDialog({ profiles, activeId, onClose, onCreate, onEdit, onLibrary }: { profiles: UserProfileRecord[]; activeId: string; onClose: () => void; onCreate: () => void; onEdit: (id: string) => void; onLibrary?: () => void }) {
   useEffect(() => { const previousOverflow = document.body.style.overflow; document.body.style.overflow = "hidden"; return () => { document.body.style.overflow = previousOverflow; }; }, []);
   return <div className="dialog-backdrop profile-backdrop" role="presentation" onMouseDown={onClose}>
     <section className="profiles-dialog" role="dialog" aria-modal="true" aria-labelledby="profiles-title" onMouseDown={(event) => event.stopPropagation()}>
       <header><div><span>USER DIRECTORY</span><h2 id="profiles-title">已录入用户</h2></div><button type="button" className="icon-button" title="关闭" onClick={onClose}><X size={19} /></button></header>
       <div className="profiles-list">{profiles.length ? profiles.map((record) => <button type="button" key={record.id} className={record.id === activeId ? "active" : ""} onClick={() => onEdit(record.id)}><b className="profile-avatar">{record.profile.avatar}</b><strong>{userProfileLabel(record)}</strong><span>{record.profile.englishName || "未填写英文名"}</span><i>{record.id === activeId ? "当前用户" : "查看资料"}</i></button>) : <p>尚未录入用户信息。</p>}</div>
-      <footer><button type="button" className="quiet-button" onClick={onClose}>关闭</button><button type="button" className="create-button" onClick={onCreate}><Plus size={16} /> 添加用户</button></footer>
+      <footer>{onLibrary && <button type="button" className="quiet-button" onClick={onLibrary}>数据目录与备份</button>}<button type="button" className="quiet-button" onClick={onClose}>关闭</button><button type="button" className="create-button" onClick={onCreate}><Plus size={16} /> 添加用户</button></footer>
     </section>
   </div>;
 }
 
 function UserProfileDialog({ profileId, profile, onClose, onSave, onNotice }: { profileId: string; profile: UserProfile; onClose: () => void; onSave: (profile: UserProfile, schoolSsoPassword: string, signature: File | null) => Promise<void>; onNotice: (message: string) => void }) {
   const [draft, setDraft] = useState<UserProfile>(profile);
+  const [deliverySettings, setDeliverySettings] = useState<UserSettings | null>(null);
+  const [deliveryError, setDeliveryError] = useState("");
+  useEffect(() => {
+    let active = true;
+    void loadSettings(profileId).then((settings) => { if (active) setDeliverySettings(applyAutomaticCollegePreset(settings ?? normalizeUserSettings({}), profile.organization, Boolean(profile.schoolSsoVerifiedAt))); })
+      .catch(() => { if (active) setDeliveryError("无法读取投递设置，请关闭后重试"); });
+    return () => { active = false; };
+  }, [profileId]);
+  useEffect(() => {
+    setDeliverySettings((current) => current ? applyAutomaticCollegePreset(current, draft.organization, Boolean(draft.schoolSsoVerifiedAt)) : current);
+  }, [draft.organization, draft.schoolSsoVerifiedAt]);
   const [tab, setTab] = useState<ProfileTab>("identity");
   const [schoolSsoPassword, setSchoolSsoPassword] = useState("");
   const [signature, setSignature] = useState<File | null>(null);
@@ -1042,12 +1066,12 @@ function UserProfileDialog({ profileId, profile, onClose, onSave, onNotice }: { 
         setDraft(nextProfile);
         await onSave(nextProfile, "", null);
       }
-      return message;
+      return { message, profile: payload.validation?.state === "success" ? { ...draft, employeeId: payload.validation.identity?.employeeId || draft.schoolSsoAccount, organization: payload.validation.identity?.organization || draft.organization, schoolSsoVerifiedAt: new Date().toISOString() } : undefined };
     } catch (validationError) {
       const message = validationError instanceof Error ? validationError.message : "学校 SSO 验证失败";
       setSsoValidation(message);
       setSsoValidationState("failed");
-      return message;
+      return { message, profile: undefined };
     } finally {
       setSsoVerifying(false);
     }
@@ -1081,16 +1105,30 @@ function UserProfileDialog({ profileId, profile, onClose, onSave, onNotice }: { 
       setMembershipLoading(false);
     }
   };
-  const submit = async () => { setSaving(true); setError(""); try { await onSave(draft, schoolSsoPassword, signature); if (schoolSsoPassword) onNotice(await verifySchoolSso()); onClose(); } catch (saveError) { setError(saveError instanceof Error ? saveError.message : "保存失败"); } finally { setSaving(false); } };
+  const submit = async () => {
+    if (!deliverySettings) { setError(deliveryError || "正在读取投递设置，请稍候"); return; }
+    setSaving(true); setError("");
+    try {
+      await onSave(draft, schoolSsoPassword, signature);
+      let nextSettings = deliverySettings;
+      if (schoolSsoPassword) {
+        const validation = await verifySchoolSso();
+        onNotice(validation.message);
+        if (validation.profile) nextSettings = applyAutomaticCollegePreset(nextSettings, validation.profile.organization, true);
+      }
+      await saveSettings(nextSettings, profileId);
+      onClose();
+    } catch (saveError) { setError(saveError instanceof Error ? saveError.message : "保存失败"); } finally { setSaving(false); }
+  };
 
   return <div className="dialog-backdrop profile-backdrop" role="presentation" onMouseDown={onClose}>
     <section className="profile-dialog" role="dialog" aria-modal="true" aria-labelledby="profile-title" onMouseDown={(event) => event.stopPropagation()}>
       <header><div><span>USER PROFILE</span><h2 id="profile-title">用户信息</h2></div><button type="button" className="icon-button" title="关闭" onClick={onClose}><X size={19} /></button></header>
       <div className="profile-tabs" role="tablist" aria-label="用户资料分类">{([ ["identity", "身份与签名"], ["invoice", "发票抬头"], ["membership", "会员"], ["systems", "系统凭证"] ] as const).map(([id, label]) => <button key={id} type="button" role="tab" aria-selected={tab === id} className={tab === id ? "selected" : ""} onClick={() => setTab(id)}>{label}</button>)}</div>
-      {tab === "identity" && <div className="profile-panel"><label>中文姓名<input value={draft.chineseName} onChange={(event) => setField("chineseName", event.target.value)} placeholder="例如：张三" /></label><label>英文姓名<input value={draft.englishName} onChange={(event) => setField("englishName", event.target.value)} placeholder="例如：San Zhang" /></label><label>职务/职称<input value={draft.jobTitle} onChange={(event) => setField("jobTitle", event.target.value)} placeholder="未填写则使用教职工" /></label><label>常住地（用于判定去程/返程）<input value={draft.homeCity} onChange={(event) => setField("homeCity", event.target.value)} placeholder="如：上海" autoComplete="off" /></label><div className="avatar-field"><span>头像</span><div className="avatar-preview" aria-label={`当前头像 ${draft.avatar}`}>{draft.avatar}</div><div className="avatar-controls"><div className="avatar-options" role="radiogroup" aria-label="选择头像">{["🙂", "🧘", "👩‍🏫", "👨‍🏫", "📚", "🖋️", "🌿", "🌙"].map((avatar) => <button key={avatar} type="button" role="radio" aria-checked={draft.avatar === avatar} className={draft.avatar === avatar ? "selected" : ""} onClick={() => setField("avatar", avatar)}>{avatar}</button>)}</div><label className="avatar-custom"><input value={draft.avatar} maxLength={8} onChange={(event) => setField("avatar", event.target.value)} placeholder="自定义 Emoji" aria-label="自定义 Emoji" /></label></div></div><div className="signature-field"><div><strong>签名 PNG</strong><span>{signature?.name ?? (draft.signatureUpdated ? "已保存本地签名" : "尚未上传")}</span></div>{draft.signatureUpdated && !signature && <img src={`/api/user-signature?profileId=${encodeURIComponent(profileId)}`} alt="当前签名" />}<label className="quiet-button">选择 PNG<input type="file" accept="image/png" hidden onChange={(event) => setSignature(event.target.files?.[0] ?? null)} /></label></div></div>}
+      {tab === "identity" && <div className="profile-panel"><label>中文姓名<input value={draft.chineseName} onChange={(event) => setField("chineseName", event.target.value)} placeholder="例如：张三" /></label><label>英文姓名<input value={draft.englishName} onChange={(event) => setField("englishName", event.target.value)} placeholder="例如：San Zhang" /></label><label>职务/职称<input value={draft.jobTitle} onChange={(event) => setField("jobTitle", event.target.value)} placeholder="未填写则使用教职工" /></label><label>常住地（用于判定去程/返程）<input value={draft.homeCity} onChange={(event) => setField("homeCity", event.target.value)} placeholder="如：上海" autoComplete="off" /></label><div className="avatar-field"><span>头像</span><div className="avatar-preview" aria-label={`当前头像 ${draft.avatar}`}>{draft.avatar}</div><div className="avatar-controls"><div className="avatar-options" role="radiogroup" aria-label="选择头像">{["🙂", "🧘", "👩‍🏫", "👨‍🏫", "📚", "🖋️", "🌿", "🌙"].map((avatar) => <button key={avatar} type="button" role="radio" aria-checked={draft.avatar === avatar} className={draft.avatar === avatar ? "selected" : ""} onClick={() => setField("avatar", avatar)}>{avatar}</button>)}</div><label className="avatar-custom"><input value={draft.avatar} maxLength={8} onChange={(event) => setField("avatar", event.target.value)} placeholder="自定义 Emoji" aria-label="自定义 Emoji" /></label></div></div><div className="signature-field"><div><strong>签名 PNG</strong><span>{signature?.name ?? (draft.signatureUpdated ? "已保存本地签名" : "尚未上传")}</span></div>{draft.signatureUpdated && !signature && <img src={workspacePath(`/api/user-signature?profileId=${encodeURIComponent(profileId)}`)} alt="当前签名" />}<label className="quiet-button">选择 PNG<input type="file" accept="image/png" hidden onChange={(event) => setSignature(event.target.files?.[0] ?? null)} /></label></div></div>}
       {tab === "invoice" && <div className="profile-panel"><label>发票抬头<input value={draft.invoiceTitle} onChange={(event) => setField("invoiceTitle", event.target.value)} placeholder="单位全称" /></label><label>纳税人识别号<input value={draft.taxId} onChange={(event) => setField("taxId", event.target.value)} /></label><label>单位地址及电话（可选）<input value={draft.invoiceAddressPhone} onChange={(event) => setField("invoiceAddressPhone", event.target.value)} /></label><label>开户行及账号（可选）<input value={draft.invoiceBankAccount} onChange={(event) => setField("invoiceBankAccount", event.target.value)} /></label></div>}
       {tab === "membership" && <div className="profile-panel membership-panel"><header><div><strong>会员资料</strong><span>上传会员卡、证明或收据后自动提取关键信息</span></div><button type="button" className="quiet-button" disabled={membershipLoading} onClick={() => membershipInput.current?.click()}><Upload size={14} />{membershipLoading ? "识别中" : "上传会员凭证"}</button><input ref={membershipInput} type="file" accept="application/pdf,.pdf" hidden onChange={(event) => { void uploadMembership(event.target.files?.[0] ?? null); event.currentTarget.value = ""; }} /></header><div className="membership-cards">{draft.memberships.length ? orderMemberships(draft.memberships).map((membership) => { const details = resolvedMembership(membership, draft.memberships); const validity = details.validUntil ? (details.validUntil < new Date().toISOString().slice(0, 10) ? "已过期" : "有效") : ""; return <article key={membership.id} className={details.parentName ? "membership-child" : ""}><div><strong>{membership.organization}</strong>{details.parentName && <em>隶属 {details.parentName}</em>}{membership.website && <a href={membership.website} target="_blank" rel="noreferrer">官网</a>}</div><p>{[details.level, validity, details.number && `会员号 ${details.number}`, details.effectiveDate && `生效 ${details.effectiveDate}`, details.validUntil && `有效至 ${details.validUntil}`].filter(Boolean).join(" · ") || "待从会员凭证识别"}</p>{details.parent && <small>会籍编号与有效期随主会员同步</small>}<div className="membership-card-actions"><button type="button" title={`删除 ${membership.organization}`} onClick={() => setDraft((current) => ({ ...current, memberships: current.memberships.filter((item) => item.id !== membership.id && item.parentId !== membership.id) }))}><X size={14} /></button></div></article>; }) : <p className="membership-empty">上传会员凭证后自动生成资料卡。</p>}</div><details className="membership-add"><summary>添加其他会员</summary><div><input value={membershipName} onChange={(event) => setMembershipName(event.target.value)} placeholder="其他会员名称" /><input value={membershipWebsite} onChange={(event) => setMembershipWebsite(event.target.value)} placeholder="官网（可选）" /><input value={membershipParentName} onChange={(event) => setMembershipParentName(event.target.value)} placeholder="隶属主会员（可选）" list="membership-parent-options" /><datalist id="membership-parent-options">{draft.memberships.filter((membership) => !membership.parentId).map((membership) => <option key={membership.id} value={membership.organization} />)}</datalist><input value={membershipNumber} onChange={(event) => setMembershipNumber(event.target.value)} placeholder="会员号（可选）" /><input value={membershipLevel} onChange={(event) => setMembershipLevel(event.target.value)} placeholder="会员等级（可选）" /><input type="date" value={membershipEffectiveDate} onChange={(event) => setMembershipEffectiveDate(event.target.value)} aria-label="生效日期" /><input type="date" value={membershipValidUntil} onChange={(event) => setMembershipValidUntil(event.target.value)} aria-label="有效期至" /><button type="button" className="quiet-button" onClick={addMembership}>添加</button></div></details></div>}
-      {tab === "systems" && <div className="profile-panel systems-panel"><p>学校系统使用同一 SSO 凭证；密码保存在本机的系统加密存储，浏览器不会保存或回显。</p><fieldset className="browser-runtime"><legend>验证浏览器 <i className={`validation-dot ${browserValidationState}`} aria-label="验证浏览器状态" /></legend><input value={browserPath || "尚未选择浏览器"} readOnly aria-label="已选浏览器路径" /><button type="button" className="quiet-button" disabled={browserRuntimeBusy} onClick={() => void pickBrowserPath()}>选择浏览器</button><button type="button" className="quiet-button" disabled={browserRuntimeBusy} onClick={() => void scanBrowsers()}>扫描本机</button><button type="button" className="quiet-button" disabled={browserRuntimeBusy || browserRuntime.managedAvailable} onClick={() => void installBrowserRuntime()}>{browserRuntime.installing ? "下载中" : browserRuntime.managedAvailable ? "已下载" : "下载 Chromium"}</button><small className="sso-validation">{browserRuntime.browserName ? `当前使用：${browserRuntime.browserName}${browserRuntime.browserVersion ? ` ${browserRuntime.browserVersion}` : ""}` : browserValidation || browserRuntime.installError || (browserRuntime.source === "custom" ? "使用自选浏览器，验证通过" : browserRuntime.source === "managed" ? "使用票据簿管理的 Chromium，验证通过" : "请先选择、扫描或下载验证浏览器")}</small>{browserCandidates.length > 0 && <div className="browser-candidates">{browserCandidates.map((candidate) => <button type="button" key={candidate.executablePath} disabled={browserRuntimeBusy} onClick={() => void saveBrowserPath(candidate.executablePath)}><strong>{candidate.label}</strong><span>{candidate.executablePath}</span></button>)}</div>}</fieldset><fieldset><legend>学校 SSO <i className={`validation-dot ${ssoValidationState}`} aria-label="学校 SSO 验证状态" /></legend><input value={draft.schoolSsoAccount} onChange={(event) => setField("schoolSsoAccount", event.target.value)} placeholder="统一身份认证账号" /><input type="password" value={schoolSsoPassword} onChange={(event) => setSchoolSsoPassword(event.target.value)} placeholder={credentialStatus.schoolSsoConfigured ? "已保存；留空则不改动" : "输入密码"} autoComplete="new-password" /><button type="button" className="quiet-button" disabled={ssoVerifying || browserRuntime.source === "none"} onClick={() => void verifySchoolSso()}>{ssoVerifying ? "验证中" : "验证登录"}</button><small className="sso-validation">{ssoValidation || (draft.schoolSsoVerifiedAt ? "验证通过" : browserRuntime.source === "none" ? "请先配置并验证浏览器" : credentialStatus.schoolSsoConfigured ? "密码已存入 Keychain，等待验证" : "尚未保存密码")}</small>{draft.schoolSsoVerifiedAt && <div className="sso-identity"><span>工号 {draft.employeeId || draft.schoolSsoAccount}</span>{draft.organization && <strong>{draft.organization}</strong>}</div>}</fieldset></div>}
+      {tab === "systems" && <div className="profile-panel systems-panel"><p>学校系统使用同一 SSO 凭证；密码保存在本机的系统加密存储，浏览器不会保存或回显。</p><fieldset className="browser-runtime"><legend>验证浏览器 <i className={`validation-dot ${browserValidationState}`} aria-label="验证浏览器状态" /></legend><input value={browserPath || "尚未选择浏览器"} readOnly aria-label="已选浏览器路径" /><button type="button" className="quiet-button" disabled={browserRuntimeBusy} onClick={() => void pickBrowserPath()}>选择浏览器</button><button type="button" className="quiet-button" disabled={browserRuntimeBusy} onClick={() => void scanBrowsers()}>扫描本机</button><button type="button" className="quiet-button" disabled={browserRuntimeBusy || browserRuntime.managedAvailable} onClick={() => void installBrowserRuntime()}>{browserRuntime.installing ? "下载中" : browserRuntime.managedAvailable ? "已下载" : "下载 Chromium"}</button><small className="sso-validation">{browserRuntime.browserName ? `当前使用：${browserRuntime.browserName}${browserRuntime.browserVersion ? ` ${browserRuntime.browserVersion}` : ""}` : browserValidation || browserRuntime.installError || (browserRuntime.source === "custom" ? "使用自选浏览器，验证通过" : browserRuntime.source === "managed" ? "使用票据簿管理的 Chromium，验证通过" : "请先选择、扫描或下载验证浏览器")}</small>{browserCandidates.length > 0 && <div className="browser-candidates">{browserCandidates.map((candidate) => <button type="button" key={candidate.executablePath} disabled={browserRuntimeBusy} onClick={() => void saveBrowserPath(candidate.executablePath)}><strong>{candidate.label}</strong><span>{candidate.executablePath}</span></button>)}</div>}</fieldset><fieldset><legend>学校 SSO <i className={`validation-dot ${ssoValidationState}`} aria-label="学校 SSO 验证状态" /></legend><input value={draft.schoolSsoAccount} onChange={(event) => setField("schoolSsoAccount", event.target.value)} placeholder="统一身份认证账号" /><input type="password" value={schoolSsoPassword} onChange={(event) => setSchoolSsoPassword(event.target.value)} placeholder={credentialStatus.schoolSsoConfigured ? "已保存；留空则不改动" : "输入密码"} autoComplete="new-password" /><button type="button" className="quiet-button" disabled={ssoVerifying || browserRuntime.source === "none"} onClick={() => void verifySchoolSso()}>{ssoVerifying ? "验证中" : "验证登录"}</button><small className="sso-validation">{ssoValidation || (draft.schoolSsoVerifiedAt ? "验证通过" : browserRuntime.source === "none" ? "请先配置并验证浏览器" : credentialStatus.schoolSsoConfigured ? "密码已存入 Keychain，等待验证" : "尚未保存密码")}</small>{draft.schoolSsoVerifiedAt && <div className="sso-identity"><span>工号 {draft.employeeId || draft.schoolSsoAccount}</span>{draft.organization && <strong>{draft.organization}</strong>}</div>}</fieldset><fieldset className="profile-delivery"><legend>投递设置</legend>{deliverySettings ? <DeliverySettingsForm settings={deliverySettings} onChange={setDeliverySettings} /> : <p role="status">{deliveryError || "正在读取投递设置…"}</p>}</fieldset></div>}
       {error && <p className="backend-error">{error}</p>}
       <footer><button type="button" className="quiet-button" onClick={onClose}>取消</button><button type="button" className="create-button" disabled={saving} onClick={() => void submit()}>{saving ? "保存中" : "保存"}</button></footer>
     </section>
@@ -1331,12 +1369,12 @@ function ElabBillsSection({ line, expenses, onSave, refreshLine, onSaveProject, 
   const [planDraft, setPlanDraft] = useState<ElabHcPlanView | null>(null);
   // jobId 持久化：30s 对齐等引发的组件重挂载会把 job state 清零（「提交中」凭空消失）——
   // server 端任务还在跑，恢复 jobId 即恢复轮询，状态无损续接。
-  const [jobId, setJobIdState] = useState(() => sessionStorage.getItem(`elabJobId:${line.id}`) ?? "");
+  const [jobId, setJobIdState] = useState(() => sessionStorage.getItem(workspaceStorageKey(`elabJobId:${line.id}`)) ?? "");
   const setJobId = (id: string) => {
     setJobIdState(id);
     try {
-      if (id) sessionStorage.setItem(`elabJobId:${line.id}`, id);
-      else sessionStorage.removeItem(`elabJobId:${line.id}`);
+      if (id) sessionStorage.setItem(workspaceStorageKey(`elabJobId:${line.id}`), id);
+      else sessionStorage.removeItem(workspaceStorageKey(`elabJobId:${line.id}`));
     } catch { /* 忽略 */ }
   };
 
@@ -1682,6 +1720,8 @@ function MatchedMaterialGroup({ tone, renderHeading, children }: {
   </div>;
 }
 
+type PendingMaterialUpload = { id: number; lineId: string; requirementId?: string; paths: string[] };
+
 function LineCard({
   line,
   records,
@@ -1702,7 +1742,7 @@ function LineCard({
   onSaveElabBills,
   onSaveProject,
   budgets,
-  uploading,
+  pendingUploads,
   refreshing,
   treasuryPulsing,
   openingTemplate,
@@ -1732,7 +1772,7 @@ function LineCard({
   onSaveElabBills: (lineId: string, bills: ElabBillRecord[]) => void;
   onSaveProject: (lineId: string, projectId: string) => void;
   budgets: Array<{ projectId: string; projectName: string }>;
-  uploading: boolean;
+  pendingUploads: PendingMaterialUpload[];
   refreshing: boolean;
   treasuryPulsing: boolean;
   openingTemplate: boolean;
@@ -1748,19 +1788,19 @@ function LineCard({
   // 分组金额悬浮小签：.line-card 是 overflow:hidden，内嵌 absolute 会被裁剪——用 fixed 定位逃逸（先例 .file-preview-popover）。
   const [ringTip, setRingTip] = useState<{ x: number; y: number; text: string } | null>(null);
   const [archivedExpanded, setArchivedExpanded] = useState(false);
-  const [elabDialogOpen, setElabDialogOpenState] = useState(() => sessionStorage.getItem(`elabDialogOpen:${line.id}`) === "1");
-  const [elabPresetSystem, setElabPresetSystem] = useState<"zcgl" | "wxzc">(() => (sessionStorage.getItem(`elabDialogSystem:${line.id}`) as "zcgl" | "wxzc") || "zcgl");
+  const [elabDialogOpen, setElabDialogOpenState] = useState(() => sessionStorage.getItem(workspaceStorageKey(`elabDialogOpen:${line.id}`)) === "1");
+  const [elabPresetSystem, setElabPresetSystem] = useState<"zcgl" | "wxzc">(() => (sessionStorage.getItem(workspaceStorageKey(`elabDialogSystem:${line.id}`)) as "zcgl" | "wxzc") || "zcgl");
   // 刷新（dev 重启/误操作 full reload）会丢 React 状态——弹窗开合持久化到 sessionStorage，重载后自动恢复
   const setElabDialogOpen = (open: boolean) => {
     setElabDialogOpenState(open);
     try {
-      if (open) sessionStorage.setItem(`elabDialogOpen:${line.id}`, "1");
-      else { sessionStorage.removeItem(`elabDialogOpen:${line.id}`); sessionStorage.removeItem(`elabDialogSystem:${line.id}`); }
+      if (open) sessionStorage.setItem(workspaceStorageKey(`elabDialogOpen:${line.id}`), "1");
+      else { sessionStorage.removeItem(workspaceStorageKey(`elabDialogOpen:${line.id}`)); sessionStorage.removeItem(workspaceStorageKey(`elabDialogSystem:${line.id}`)); }
     } catch { /* 忽略 */ }
   };
   const openElabDialog = (preset: "zcgl" | "wxzc") => {
     setElabPresetSystem(preset);
-    try { sessionStorage.setItem(`elabDialogSystem:${line.id}`, preset); } catch { /* 忽略 */ }
+    try { sessionStorage.setItem(workspaceStorageKey(`elabDialogSystem:${line.id}`), preset); } catch { /* 忽略 */ }
     setElabDialogOpen(true);
   };
   const [submittedExpanded, setSubmittedExpanded] = useState(false);
@@ -1885,23 +1925,11 @@ function LineCard({
       {bill.voucherNo ? ` · 凭证 ${bill.voucherNo}` : ""}
     </span>)}
   </span>;
-  // 行标签带品名：从规范文件名抽商品名（date_商户_品名_分类_金额），泛词（账单/支付记录等）不算品名。
-  const goodsFromName = (name: string): string => {
-    const parts = name.replace(/\.[^.]+$/, "").split("_");
-    const generic = /^(账单|支付记录|费用清单|发票|收据|截图|行程单|订单|水单|购买截图|低值设备发票|低值设备购买截图|报账单|资产入账单|套餐价格截图|套餐价格|价格截图|产品页面截图|产品页面|支付记录截图|收据截图)$/;
-    // elab 单号段与金额段不是品名——单号在节点小字展示，标题重复显示过长
-    const billNoLike = /^[A-Z]{2,6}\d{6,}$/;
-    const amountLike = /^(CNY|USD|SGD|EUR|JPY|HKD)[\d.]+$/i;
-    const candidates = /^\d{4}-\d{2}-\d{2}$/.test(parts[0] ?? "") ? parts.slice(2) : parts.slice(1);
-    for (const part of candidates) {
-      if (part && !generic.test(part) && !billNoLike.test(part) && !amountLike.test(part) && !/^(?:[1-9]|1[0-2])月付款$/.test(part) && part.length <= 10) return part;
-    }
-    return "";
-  };
   const renderSingleRow = (requirement: Requirement, attachment: boolean, files: ReceiptRecord[], index: number, heading?: (label: string) => React.ReactNode) => {
     const key = requirementKey(line.id, requirement.id);
     const resolvedNode = workflow.nodes[requirement.id];
     const file = files[index];
+    const recognizing = pendingUploads.some((task) => file ? task.paths.includes(file.path) : task.requirementId === requirement.id);
     // elab 前置单（资产入账单/软件服务费报账单）：完成 = 对应系统存在已审核单；[AI 填报] 打开前置弹窗
     const isPreapproval = requirement.templateId === "preapproval";
     const preSystem = requirement.id === "low-value-gear-elab" ? "zcgl" : "wxzc";
@@ -1913,7 +1941,7 @@ function LineCard({
       ? resolvedNode.status === "complete" || resolvedNode.status === "manually-confirmed"
       : key in overrides ? overrides[key] : files.length > 0;
     const manuallyConfirmed = complete && !file && overrides[key] === true;
-    const goods = goodsFromName(file?.name ?? "");
+    const goods = goodsNameFromFilename(file?.name ?? "", requirement.label);
     const baseLabel = goods ? `${goods} · ${requirement.label}` : requirement.label;
     const paymentMonth = file ? paymentMonths.get(file.path) : undefined;
     const number = materialRowNumber(files, index, materialExpenseLinks, Boolean(resolvedNode?.evidenceTypes?.includes("payment-proof")));
@@ -1923,17 +1951,19 @@ function LineCard({
       key={files.length > 1 ? `${requirement.id}-${index + 1}` : requirement.id}
     >
       <button
-        className={`check-control ${complete ? "is-complete" : ""} ${manuallyConfirmed ? "is-manual" : ""} ${resolvedNode?.status === "blocked" ? "is-blocked" : ""}`}
-        title={complete ? "标记为未完成" : "标记为已完成"}
-        onClick={() => onToggleRequirement(line.id, requirement.id, !complete)}
+        className={`check-control ${recognizing ? "is-recognizing" : ""} ${complete ? "is-complete" : ""} ${manuallyConfirmed ? "is-manual" : ""} ${resolvedNode?.status === "blocked" ? "is-blocked" : ""}`}
+        title={recognizing ? "正在识别材料" : complete ? "标记为未完成" : "标记为已完成"}
+        aria-label={recognizing ? `${requirement.label}正在识别` : complete ? "标记为未完成" : "标记为已完成"}
+        aria-busy={recognizing || undefined}
+        onClick={() => { if (!recognizing) onToggleRequirement(line.id, requirement.id, !complete); }}
       >
-        {complete && <Check size={14} />}
+        {recognizing ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : complete && <Check size={14} />}
       </button>
       <div className="requirement-copy"><strong className={(file && preapprovalCoveredPaths.has(file.path)) || (isPreapproval && preApproved) ? "preapproval-linked" : undefined}>{heading ? heading(rowLabel) : rowLabel}{manuallyConfirmed && "（已提供）"}{index === 0 && (requirement.templateId === "traffic-explanation" || requirement.templateId === "rebooking-explanation") ? <button type="button" className="template-link" disabled={openingTemplate} onClick={() => onAiWrite(line, requirement)} title="根据事实生成草稿并保存为 PDF"><FilePenLine size={12} /> [AI 编写]</button> : index === 0 && requirement.templateId === "preapproval" ? <button type="button" className="template-link" onClick={() => openElabDialog(preSystem)} title={preSystem === "zcgl" ? "AI 填报 elab 材料易耗品低值品报账单，自动提交并自动审核" : "AI 填报 wxzc 软件服务费报账单（保存草稿，科技处人工提交）"}><Sparkles size={12} /> [AI 填报]</button> : index === 0 && requirement.id.endsWith("-fee-schedule") ? <button type="button" className="template-link" onClick={() => onOpenEvidenceSearch(line, requirement)} title="搜索历史费用清单，可按需用 AI 排序或选中引用"><Search size={12} /> [AI 搜索]</button> : index === 0 && requirement.templateId && <button type="button" className="template-link" disabled={openingTemplate} onClick={() => onOpenTemplate(line, requirement)} title="新建临时副本并打开编辑"><FilePenLine size={12} /> [模板]</button>}{file && <button type="button" className="icon-button file-remove" title={`移除 ${file.name}（磁盘文件保留，归档时清理）`} onClick={() => onRemoveMaterial(file.path)}><X size={12} /></button>}</strong><span>{isPreapproval ? preStatusText : manuallyConfirmed ? requirement.hint : complete && file ? fileDisplayName(file) : requirement.hint}</span></div>
       {file ? (
         <FilePreviewTrigger file={file} />
       ) : (
-        <label className={`row-action ${uploading ? "is-disabled" : ""}`}><Upload size={14} /> 上传<input hidden disabled={uploading} type="file" multiple accept={ACCEPTED_FILES} onChange={(event) => onUpload(event.target.files, requirement)} /></label>
+        <label className="row-action"><Upload size={14} /> 上传<input hidden type="file" multiple accept={ACCEPTED_FILES} onChange={(event) => { onUpload(event.target.files, requirement); event.currentTarget.value = ""; }} /></label>
       )}
     </div>;
   };
@@ -2141,8 +2171,8 @@ function LineCard({
           </div>
           <ElabBillsSection inlineEntry={false} forceOpen={elabDialogOpen} presetSystem={elabPresetSystem} onClose={() => setElabDialogOpen(false)} line={line} expenses={lineDedupe.kept} onSave={onSaveElabBills} refreshLine={onRefreshRecords} onSaveProject={onSaveProject} budgets={budgets} />
           <footer className="line-footer">
-            <input ref={bulkInput} hidden type="file" multiple accept={ACCEPTED_FILES} onChange={(event) => onUpload(event.target.files)} />
-            <button className="quiet-button" disabled={uploading} onClick={() => bulkInput.current?.click()}><Upload size={16} /> 批量补充</button>
+            <input ref={bulkInput} hidden type="file" multiple accept={ACCEPTED_FILES} onChange={(event) => { onUpload(event.target.files); event.currentTarget.value = ""; }} />
+            <button className="quiet-button" onClick={() => bulkInput.current?.click()}><Upload size={16} /> 批量补充</button>
             {/* 流程提示（elab/wxzc/图书馆验收等长文案）不入页面平铺——elab 前置见弹窗，其余在递交面板核验处呈现 */}
             <span className={`line-file-count ${formalIssues.length ? "is-model-issue" : ""}`}>{formalIssues.length ? formalIssues[0] : `已收录 ${lineRecords.length} 份文件`}</span>
             <button className={`archive-button ${billsPosted ? "" : "is-manual"}`} title={billsPosted ? "归档" : "手动归档材料"} onClick={() => onArchive(line)}><Archive size={16} /> 归档</button>
@@ -2470,7 +2500,7 @@ function PrintSettingsDialog({ summary, loading, onClose, onSelect, onRefresh }:
   </div>;
 }
 
-function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrintConfirm, printerSummary, formalModel, applicantName, employeeId, firstRunDelivery, onClose, onPrint, onManualSubmit, onSaveDelivery, onSaveProject, onSplitLine, onOnlineSubmitted }: {
+function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrintConfirm, printerSummary, formalModel, applicantName, employeeId, userSettings, onClose, onPrint, onManualSubmit, onSaveDelivery, onSaveProject, onSplitLine, onOnlineSubmitted }: {
   line: ExpenseLine;
   records: ReceiptRecord[];
   printLog: Record<string, string>;
@@ -2482,7 +2512,7 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
   applicantName: string;
   /** 报销人工号（同上），开单乘坐人段使用。 */
   employeeId: string;
-  firstRunDelivery?: LineDelivery;
+  userSettings: UserSettings | null;
   onClose: () => void;
   onPrint: (paths: string[]) => Promise<PrintOutcome>;
   onManualSubmit: (line: ExpenseLine, splitExpenseIds?: string[]) => Promise<void>;
@@ -2509,7 +2539,7 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
   const [zipping, setZipping] = useState(false);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const [delivery, setDelivery] = useState<LineDelivery>(() => line.delivery ?? readLastDelivery(firstRunDelivery));
+  const [delivery, setDelivery] = useState<LineDelivery>(() => resolveDelivery(line.delivery, userSettings, undefined));
   const updateDelivery = (patch: Partial<LineDelivery>) => {
     setDelivery((current) => {
       const next = { ...current, ...patch };
@@ -2703,7 +2733,6 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
         body: JSON.stringify({ lineId: line.id, plan: { summary, attachmentDesc, campus: delivery.campus, approver: delivery.approver, projectId, totalExpected: plan?.expectedAmount ?? "", travelerName: applicantName, travelerSno: employeeId, autoSubmit: autoSubmit ? "true" : "false", group: selectedGroup } }) });
       const body = await response.json() as { jobId?: string; error?: string };
       if (!response.ok || !body.jobId) throw new Error(body.error || "无法启动线上递交");
-      rememberLastDelivery(delivery);
       onOnlineSubmitted(line.id, body.jobId);
       onClose();
     } catch (startError) {
@@ -2773,7 +2802,7 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
       setConfirmingPrint(false);
     }
   };
-  const submit = async () => { setSubmitting(true); setError(""); rememberLastDelivery(delivery); try { await onManualSubmit(line, submitSplitExpenseIds ?? undefined); } catch (submitError) { setError(submitError instanceof Error ? submitError.message : "递交失败"); setSubmitting(false); } };
+  const submit = async () => { setSubmitting(true); setError(""); try { await onManualSubmit(line, submitSplitExpenseIds ?? undefined); } catch (submitError) { setError(submitError instanceof Error ? submitError.message : "递交失败"); setSubmitting(false); } };
   return <div className="dialog-backdrop submit-dialog-backdrop" role="presentation" onMouseDown={onClose}>
     <section ref={dialogRef} style={lockedHeight ? { height: lockedHeight } : undefined} className={`submit-dialog ${onlineOpen ? "is-online-open" : ""}`} role="dialog" aria-modal="true" aria-labelledby="submit-dialog-title" onMouseDown={(event) => event.stopPropagation()}>
       <header><div><span>SUBMISSION</span><h2 id="submit-dialog-title">递交「{line.title}」</h2></div><button type="button" className="icon-button" title="关闭" onClick={onClose}><X size={19} /></button></header>
@@ -3022,7 +3051,8 @@ function TerminalConsole() {
   </>;
 }
 
-function App({ firstRunDelivery }: { firstRunDelivery?: LineDelivery }) {
+function App() {
+  const [userSettings, setUserSettings] = useState<UserSettings | null>(null);
   // 项目预算表列表：elab 前置单弹窗的报销项目下拉（与线上递交 /api/budgets 同源）
   const [projectBudgets, setProjectBudgets] = useState<Array<{ projectId: string; projectName: string }>>([]);
   useEffect(() => {
@@ -3040,8 +3070,8 @@ function App({ firstRunDelivery }: { firstRunDelivery?: LineDelivery }) {
   const [archiveTarget, setArchiveTarget] = useState<ExpenseLine | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<ExpenseLine | null>(null);
   const [splitting, setSplitting] = useState(false);
-  // 上传状态按票据集隔离：一个票据集分类中不影响其他票据集/材料行的上传。
-  const [uploadingLineId, setUploadingLineId] = useState("");
+  const [pendingUploads, setPendingUploads] = useState<PendingMaterialUpload[]>([]);
+  const nextUploadId = useRef(0);
   const [refreshingLineId, setRefreshingLineId] = useState("");
   const [openingTemplateId, setOpeningTemplateId] = useState("");
   const [askAiTarget, setAskAiTarget] = useState<ExpenseLine | null>(null);
@@ -3101,17 +3131,30 @@ function App({ firstRunDelivery }: { firstRunDelivery?: LineDelivery }) {
   const [userProfiles, setUserProfiles] = useState<UserProfileRecord[]>(loadUserProfiles);
   const [activeProfileId, setActiveProfileId] = useState(loadActiveUserProfileId);
   const [notice, setNotice] = useState("");
+  const noticeTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(noticeTimer.current), []);
   const [releaseNotesOpen, setReleaseNotesOpen] = useState(false);
-  const [systemSettingsOpen, setSystemSettingsOpen] = useState(false);
+  const [dataLibraryOpen, setDataLibraryOpen] = useState(false);
+  const [libraryStatus, setLibraryStatus] = useDataLibrary();
+  const [logHistoryOpen, setLogHistoryOpen] = useState(false);
   const [printSettingsOpen, setPrintSettingsOpen] = useState(false);
   const [printerSummary, setPrinterSummary] = useState<PrinterSummary | null>(null);
   const [treasuryPolling, setTreasuryPolling] = useState(false);
   const [archivingPosted, setArchivingPosted] = useState(false);
-  const showNotice = (message: string) => { appLog(/失败|错误|异常/.test(message) ? "error" : "info", message); setNotice(message); window.setTimeout(() => setNotice(""), 3200); };
+  const showNotice = (message: string) => { appLog(/失败|错误|异常/.test(message) ? "error" : "info", message); window.clearTimeout(noticeTimer.current); setNotice(message); noticeTimer.current = window.setTimeout(() => setNotice(""), 3200); };
   const [printersLoading, setPrintersLoading] = useState(false);
   const [printLog, setPrintLog] = useState<Record<string, string>>({});
   const [unconfirmedPrintHashes, setUnconfirmedPrintHashes] = useState<ReadonlySet<string>>(() => new Set());
   const [submitTarget, setSubmitTarget] = useState<ExpenseLine | null>(null);
+  const openSubmit = async (line: ExpenseLine) => {
+    try {
+      const settings = await loadSettings(activeProfileId || "profile-default");
+      setUserSettings(settings);
+      setSubmitTarget(line);
+    } catch {
+      showNotice("读取投递设置失败，请检查数据目录后重试");
+    }
+  };
   const [onlineJob, setOnlineJob] = useState<OnlineJobState | null>(loadOnlineJob);
   useEffect(() => {
     if (onlineJob) localStorage.setItem(ONLINE_JOB_KEY, JSON.stringify(onlineJob));
@@ -3208,7 +3251,7 @@ function App({ firstRunDelivery }: { firstRunDelivery?: LineDelivery }) {
   };
 
   useEffect(() => {
-    fetch("/api/ai-settings").then(async (response) => {
+    const refreshAiSettings = () => fetch("/api/ai-settings").then(async (response) => {
       if (!response.ok) return;
       const payload = (await response.json()) as { settings?: Partial<AiSettings> };
       const stored = payload.settings;
@@ -3217,6 +3260,11 @@ function App({ firstRunDelivery }: { firstRunDelivery?: LineDelivery }) {
       localStorage.setItem(AI_SETTINGS_KEY, JSON.stringify(next));
       setAiSettings(next);
     }).catch(() => undefined);
+    void refreshAiSettings();
+    const onStorage = (event: StorageEvent) => { if (event.key === AI_SETTINGS_NOTIFY_KEY) void refreshAiSettings(); };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", refreshAiSettings);
+    return () => { window.removeEventListener("storage", onStorage); window.removeEventListener("focus", refreshAiSettings); };
   }, []);
 
   const lines = useMemo(() => orderLinesForView(state.lines, view), [state.lines, view]);
@@ -3396,46 +3444,61 @@ function App({ firstRunDelivery }: { firstRunDelivery?: LineDelivery }) {
   };
   const handleUpload = async (line: ExpenseLine, files: FileList | null, requirement?: Requirement) => {
     if (!files?.length) return;
-    setUploadingLineId(line.id);
+    const uploadId = ++nextUploadId.current;
+    setPendingUploads((current) => [...current, { id: uploadId, lineId: line.id, requirementId: requirement?.id, paths: [] }]);
     try {
       const importedPaths = await importFiles(files, line.folder, (names) => {
         showNotice(`跳过 ${names.length} 份重复材料（内容与已收录文件相同）：${names.join("、")}`);
       });
       if (!importedPaths.length) return;
-      // 云服务发票、收据和付款记录还需要提取日期，行内上传也走同一识别入口。
-      if (requirement && !cloudPaymentNodeKind(requirement.id)) {
-        applyClassifications(importedPaths.map((filePath) => ({ path: filePath, requirementId: requirement.id })));
-        await refresh();
-        reconcileLine(line.id);
-        showNotice(`已收录 ${files.length} 份材料，归入「${requirement.label}」`);
-        return;
-      }
-      if (aiSettings.backend !== "off" || line.kind === "日常") {
-        let assignments: ClassificationAssignment[];
-        let recognitionFailed = false;
+      setPendingUploads((current) => current.map((task) => task.id === uploadId ? { ...task, paths: importedPaths } : task));
+      // 手动指定材料项只提供归类偏好，仍需通过统一识别入口提取信息和规范命名。
+      // 服务端一次最多处理 20 份；每批完成后立即应用，后续批次失败也不会丢失已处理结果。
+      let recognized = 0;
+      let failed = 0;
+      let pending = 0;
+      let lastError = "";
+      const contextMaterials: Array<{ path: string; name: string; requirementId: string; amount?: number; currency?: string; documentDate?: string; paymentDate?: string; paymentDateBlocked?: boolean }> = lineClassificationContext(line);
+      for (let offset = 0; offset < importedPaths.length; offset += 20) {
+        const batch = importedPaths.slice(offset, offset + 20);
         try {
+          if (requirement) {
+            const manualResponse = await fetch("/api/manual-classification", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ folder: line.folder, paths: batch, requirementId: requirement.id }) });
+            if (!manualResponse.ok) throw new Error("无法保存手动归类，请重试");
+            applyClassifications(batch.map((filePath) => ({ path: filePath, requirementId: requirement.id, classificationSource: "manual", reason: "用户指定材料项" })));
+          }
           const response = await fetch("/api/auto-classify", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ folder: line.folder, paths: importedPaths, requirements: lineRequirements(line), contextMaterials: lineClassificationContext(line), preferredRequirementId: requirement?.id, backend: aiSettings.backend, model: aiSettings.model, homeCity: userProfiles.find((profile) => profile.id === activeProfileId)?.profile.homeCity?.trim() || "上海" }),
+            body: JSON.stringify({ lineId: line.id, folder: line.folder, paths: batch, requirements: lineRequirements(line), contextMaterials, preferredRequirementId: requirement?.id, backend: aiSettings.backend, model: aiSettings.model, homeCity: userProfiles.find((profile) => profile.id === activeProfileId)?.profile.homeCity?.trim() || "上海" }),
           });
           const body = await response.json() as { assignments?: ClassificationAssignment[]; error?: string };
-          if (!response.ok) throw new Error(body.error || "AI 自动分类失败");
-          assignments = body.assignments ?? [];
+          if (!response.ok) throw new Error(body.error || "自动识别失败");
+          const assignments = body.assignments ?? [];
+          setPendingUploads((current) => current.map((task) => task.id === uploadId ? { ...task, paths: [...task.paths, ...assignments.map((item) => item.path)] } : task));
+          applyClassifications(assignments);
+          const completed = assignments.filter((item) => !item.recognitionIncomplete).length;
+          recognized += completed;
+          pending += batch.length - completed;
+          contextMaterials.push(...assignments.map((item) => ({
+            path: item.path, name: item.path.split("/").pop() ?? item.path, requirementId: item.requirementId,
+            amount: item.amount ? Number(item.amount) : undefined, currency: item.currency,
+            documentDate: item.documentDate, paymentDate: item.paymentDate, paymentDateBlocked: item.paymentDateBlocked,
+          })));
         } catch (error) {
-          if (!requirement) throw error;
-          assignments = importedPaths.map((filePath) => ({ path: filePath, requirementId: requirement.id }));
-          recognitionFailed = true;
+          failed += batch.length;
+          lastError = error instanceof Error ? error.message : "自动识别失败";
+          // 保留用户指定的材料项，但明确提示识别未完成。
+          if (requirement) applyClassifications(batch.map((filePath) => ({ path: filePath, requirementId: requirement.id, classificationSource: "manual", reason: "用户指定材料项" })));
         }
-        applyClassifications(assignments);
-        await refresh();
-        reconcileLine(line.id);
-        showNotice(recognitionFailed ? `已归入「${requirement!.label}」，付款日期待识别` : `已收录 ${files.length} 份材料，已识别 ${assignments.length} 份`);
-      } else {
-        reconcileLine(line.id);
-        showNotice(`已收录并对齐 ${files.length} 份材料`);
       }
-    } catch (uploadError) { showNotice(uploadError instanceof Error ? uploadError.message : "材料上传失败"); } finally { setUploadingLineId(""); }
+      await refresh();
+      reconcileLine(line.id);
+      const unrecognized = pending + failed;
+      showNotice(unrecognized
+        ? `已收录 ${importedPaths.length} 份，${unrecognized} 份未完成识别${lastError ? `：${lastError}` : "（请配置 AI 后端）"}`
+        : `已收录并识别 ${recognized} 份材料`);
+    } catch (uploadError) { showNotice(uploadError instanceof Error ? uploadError.message : "材料上传失败"); } finally { setPendingUploads((current) => current.filter((task) => task.id !== uploadId)); }
   };
   const handleRefreshLine = async (line: ExpenseLine) => {
     setRefreshingLineId(line.id);
@@ -3481,7 +3544,12 @@ function App({ firstRunDelivery }: { firstRunDelivery?: LineDelivery }) {
       setOpeningTemplateId("");
     }
   };
-  const saveAiSettings = async (nextSettings: AiSettings, apiKey: string) => {
+  const saveAiSettings = async (nextSettings: AiSettings, apiKey: string, share: boolean, wasShared: boolean) => {
+    const updateSharing = async (enabled: boolean) => {
+      const response = await fetch("/api/workspaces", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "set-ai-sharing", profileId: currentWorkspaceId ?? "legacy", enabled }) });
+      if (!response.ok) throw new Error(((await response.json()) as { error?: string }).error ?? "无法更新 AI 共享设置");
+    };
+    if (wasShared && !share) await updateSharing(false);
     if (nextSettings.backend === "api" && apiKey) {
       const response = await fetch("/api/ai-api-key", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ apiKey }) });
       if (!response.ok) {
@@ -3494,9 +3562,11 @@ function App({ firstRunDelivery }: { firstRunDelivery?: LineDelivery }) {
       const body = (await settingsResponse.json()) as { error?: string };
       throw new Error(body.error ?? "无法保存 AI 设置");
     }
+    if (!wasShared && share) await updateSharing(true);
     localStorage.setItem(AI_SETTINGS_KEY, JSON.stringify(nextSettings));
     if (aiBackendTest?.backend !== nextSettings.backend || aiBackendTest.model !== nextSettings.model) { localStorage.removeItem(AI_BACKEND_TEST_KEY); setAiBackendTest(null); }
     setAiSettings(nextSettings);
+    localStorage.setItem(AI_SETTINGS_NOTIFY_KEY, `${Date.now()}-${Math.random()}`);
     showNotice(nextSettings.backend === "off" ? "AI 识别已关闭" : "AI 后端设置已保存");
   };
   const persistProfiles = async (profiles: UserProfileRecord[]) => {
@@ -3586,7 +3656,7 @@ function App({ firstRunDelivery }: { firstRunDelivery?: LineDelivery }) {
     <header className="masthead">
       <div className="brand-lockup"><strong>观自在 · 票据簿</strong><span>一笔一明，一单一安。</span></div>
       <nav aria-label="报销状态">{VIEWS.map((item) => <button key={item.id} className={view === item.id ? "active" : ""} onClick={() => setView(item.id)}>{item.label}<b>{counts[item.id]}</b></button>)}</nav>
-      <div className="masthead-actions"><button type="button" className="icon-button" title="系统设置" aria-label="系统设置" aria-haspopup="dialog" onClick={() => setSystemSettingsOpen(true)}><Settings size={18} /></button><button className="icon-button" title="用户信息配置" onClick={() => setUserProfilesOpen(true)}><UserCog size={18} /></button><button className="icon-button rule-library-button" title="规则库" onClick={() => setRuleLibraryOpen(true)}><ScrollText size={18} /></button><button className="icon-button" title="重新扫描材料" onClick={() => void refresh()}><RefreshCw size={18} className={loading ? "spin" : ""} /></button><button className="icon-button" title="导出本地备份" onClick={exportBackup}><Download size={18} /></button><button className="create-button" onClick={() => setNewLineOpen(true)}><Plus size={17} /> 票据集</button></div>
+      <div className="masthead-actions"><button className="icon-button" title="用户信息配置" onClick={() => setUserProfilesOpen(true)}><UserCog size={18} /></button><button className="icon-button rule-library-button" title="规则库" onClick={() => setRuleLibraryOpen(true)}><ScrollText size={18} /></button><button className="icon-button" title="重新扫描材料" onClick={() => void refresh()}><RefreshCw size={18} className={loading ? "spin" : ""} /></button><button className="icon-button" title="导出本地备份" onClick={exportBackup}><Download size={18} /></button><button className="create-button" onClick={() => setNewLineOpen(true)}><Plus size={17} /> 票据集</button></div>
       <aside className="side-dock" aria-label="快捷入口">
         <button type="button" className="dock-button" title={budgetsReady === false ? "项目预算表（未拉取，点击查看如何配置）" : budgetsReady === null ? "项目预算表（检测中）" : "项目预算表"} onClick={() => setBudgetPanelOpen(true)}><Wallet size={19} />{budgetsReady !== null && <i className={`validation-dot ${budgetsReady ? "success" : "warning"}`} aria-label={budgetsReady ? "已拉取预算数据" : "尚未拉取预算数据"} />}</button>
         <button type="button" className="dock-button" title="AI 后端设置" onClick={() => setAiSettingsOpen(true)}><Sparkles size={19} />{aiBackendTest?.backend === aiSettings.backend && aiBackendTest.model === aiSettings.model && <i className="validation-dot success" aria-label="当前模型测试通过" />}</button>
@@ -3594,6 +3664,7 @@ function App({ firstRunDelivery }: { firstRunDelivery?: LineDelivery }) {
         <button type="button" className="dock-button" title="文件搜索" aria-label="文件搜索" aria-haspopup="dialog" onClick={() => setMaterialSearchOpen(true)}><Search size={18} /></button>
         <button type="button" className="dock-button dock-button--text" title={laborStatus?.enabled === false ? "学生津贴（已停用）" : laborStatus?.currentConfirmed ? "学生津贴（本月已发）" : laborStatus ? "学生津贴（本月未发）" : "学生津贴"} onClick={() => setLaborOpen(true)}><span className="dock-text">津贴</span>{laborStatus?.enabled && <i className={`validation-dot ${laborStatus.currentConfirmed ? "success" : "failed"}`} aria-label={laborStatus.currentConfirmed ? "本月已发" : "本月未发"} />}</button>
         <button type="button" className="dock-button dock-button--text" title={dfStatus?.enabled === false ? "DF 计算（已停用）" : dfStatus?.currentConfirmed ? "DF 计算（本季度已交）" : dfStatus ? "DF 计算（本季度未交）" : "DF 计算"} onClick={() => setDfOpen(true)}><span className="dock-text">DF</span>{dfStatus?.enabled && <i className={`validation-dot ${dfStatus.currentConfirmed ? "success" : "failed"}`} aria-label={dfStatus.currentConfirmed ? "本季度已交" : "本季度未交"} />}</button>
+        <button type="button" className="dock-button" title="历史日志" aria-label="历史日志" aria-haspopup="dialog" onClick={() => setLogHistoryOpen(true)}><TerminalSquare size={19} /></button>
       </aside>
     </header>
     {view !== "active" && <section className="title-band title-band--slim">
@@ -3623,7 +3694,7 @@ function App({ firstRunDelivery }: { firstRunDelivery?: LineDelivery }) {
       )}
     </section>}
     <section ref={lineBoardRef} className={`line-board line-board--${view}`}>
-      {loading && !lines.length ? <div className="empty-state"><LoaderCircle className="spin" /><span>正在读取本地材料</span></div> : error ? <div className="empty-state"><FileText /><span>{error}</span></div> : lines.length ? lines.map((line) => <ErrorBoundary key={line.id} label={`票据卡 ${line.title}`}><LineCard key={line.id} line={line} records={records} overrides={state.requirementOverrides} formalModel={formalModel} onToggleRequirement={toggleRequirement} onRemoveMaterial={(filePath) => { removeMaterial(filePath); void refresh(); showNotice("已从系统移除该材料；磁盘文件保留，归档时清理"); }} onRefreshLine={(line) => void handleRefreshLine(line)} onRefreshRecords={() => void refresh()} onUpload={(files, requirement) => void handleUpload(line, files, requirement)} onOpenSubmit={setSubmitTarget} onAskAi={setAskAiTarget} onArchive={(line) => void handleArchive(line)} onRestore={(line) => void handleRestore(line)} onOpenTemplate={(line, requirement) => void handleOpenTemplate(line, requirement)} onAiWrite={(line, requirement) => setTrafficNoteTarget({ line, requirement })} onOpenEvidenceSearch={(line, requirement) => setEvidenceSearchTarget({ line, requirement })} onChangeKind={(line, kind) => { updateLineKind(line.id, kind); showNotice(`已切换为「${kind}」，材料项已更新；已归类文件保持不变`); }} onSaveElabBills={saveLineElabBills} onSaveProject={saveLineProject} budgets={projectBudgets} uploading={uploadingLineId === line.id} refreshing={refreshingLineId === line.id} treasuryPulsing={treasuryPulse.includes(line.id)} openingTemplate={openingTemplateId.startsWith(`${line.id}:`)} onlineJob={onlineJob && onlineJob.lineId === line.id ? onlineJob : null} onOnlineDecide={(action) => void decideOnlineJob(action)} onDismissOnlineJob={dismissOnlineJob} onStopOnlineJob={() => void stopOnlineJob()} showNotice={showNotice} /></ErrorBoundary>) : <div className="empty-state"><Archive size={28} /><strong>{view === "active" ? "还没有进行中的票据集" : "此处暂时没有内容"}</strong>{view === "active" && <button className="create-button" onClick={() => setNewLineOpen(true)}><Plus size={16} /> 新建票据集</button>}</div>}
+      {loading && !lines.length ? <div className="empty-state"><LoaderCircle className="spin" /><span>正在读取本地材料</span></div> : error ? <div className="empty-state"><FileText /><span>{error}</span></div> : lines.length ? lines.map((line) => <ErrorBoundary key={line.id} label={`票据卡 ${line.title}`}><LineCard key={line.id} line={line} records={records} overrides={state.requirementOverrides} formalModel={formalModel} onToggleRequirement={toggleRequirement} onRemoveMaterial={(filePath) => { removeMaterial(filePath); void refresh(); showNotice("已从系统移除该材料；磁盘文件保留，归档时清理"); }} onRefreshLine={(line) => void handleRefreshLine(line)} onRefreshRecords={() => void refresh()} onUpload={(files, requirement) => void handleUpload(line, files, requirement)} onOpenSubmit={(line) => void openSubmit(line)} onAskAi={setAskAiTarget} onArchive={(line) => void handleArchive(line)} onRestore={(line) => void handleRestore(line)} onOpenTemplate={(line, requirement) => void handleOpenTemplate(line, requirement)} onAiWrite={(line, requirement) => setTrafficNoteTarget({ line, requirement })} onOpenEvidenceSearch={(line, requirement) => setEvidenceSearchTarget({ line, requirement })} onChangeKind={(line, kind) => { updateLineKind(line.id, kind); showNotice(`已切换为「${kind}」，材料项已更新；已归类文件保持不变`); }} onSaveElabBills={saveLineElabBills} onSaveProject={saveLineProject} budgets={projectBudgets} pendingUploads={pendingUploads.filter((task) => task.lineId === line.id)} refreshing={refreshingLineId === line.id} treasuryPulsing={treasuryPulse.includes(line.id)} openingTemplate={openingTemplateId.startsWith(`${line.id}:`)} onlineJob={onlineJob && onlineJob.lineId === line.id ? onlineJob : null} onOnlineDecide={(action) => void decideOnlineJob(action)} onDismissOnlineJob={dismissOnlineJob} onStopOnlineJob={() => void stopOnlineJob()} showNotice={showNotice} /></ErrorBoundary>) : <div className="empty-state"><Archive size={28} /><strong>{view === "active" ? "还没有进行中的票据集" : "此处暂时没有内容"}</strong>{view === "active" && <button className="create-button" onClick={() => setNewLineOpen(true)}><Plus size={16} /> 新建票据集</button>}</div>}
     </section>
     {newLineOpen && <NewLineDialog onClose={() => setNewLineOpen(false)} onCreate={(title, kind) => { addLine(title, kind); setNewLineOpen(false); showNotice("已创建新的票据集"); }} />}
     {archiveTarget && <ArchiveDialog line={archiveTarget} expenses={formalModel?.expenses.filter((expense) => expense.setId === archiveTarget.id) ?? []} ready={allTreasuryBillsPosted(archiveTarget)} formalModel={formalModel} onClose={() => setArchiveTarget(null)} onArchive={() => void confirmArchive(archiveTarget)} onSplit={(expenseIds, archive) => void handleSplit(archiveTarget, expenseIds, archive)} />}
@@ -3644,11 +3715,13 @@ function App({ firstRunDelivery }: { firstRunDelivery?: LineDelivery }) {
     {laborOpen && <LaborDialog showNotice={showNotice} onClose={() => { setLaborOpen(false); void refreshLaborStatus(); }} />}
     {aiSettingsOpen && <AiSettingsDialog settings={aiSettings} onClose={() => setAiSettingsOpen(false)} onSave={saveAiSettings} onTestSuccess={(test) => { localStorage.setItem(AI_BACKEND_TEST_KEY, JSON.stringify(test)); setAiBackendTest(test); }} />}
     {printSettingsOpen && <PrintSettingsDialog summary={printerSummary} loading={printersLoading} onClose={() => setPrintSettingsOpen(false)} onSelect={savePrinterSelection} onRefresh={refreshPrinters} />}
-    {submitTarget && <SubmitDialog line={submitTarget} firstRunDelivery={firstRunDelivery} records={records} printLog={printLog} unconfirmedPrintHashes={unconfirmedPrintHashes} onPrintConfirm={handlePrintConfirm} printerSummary={printerSummary} formalModel={formalModel} applicantName={userProfiles.find((profile) => profile.id === activeProfileId)?.profile.chineseName.trim() ?? ""} employeeId={userProfiles.find((profile) => profile.id === activeProfileId)?.profile.employeeId.trim() ?? ""} onClose={() => setSubmitTarget(null)} onPrint={handlePrint} onManualSubmit={handleManualSubmit} onSaveDelivery={saveLineDelivery} onSaveProject={saveLineProject} onSplitLine={(line, expenseIds) => splitLine(line, expenseIds, false)} onOnlineSubmitted={(lineId, jobId, title) => { setOnlineJob({ lineId, jobId, title: title ?? submitTarget.title, state: "running", step: "", progress: 0, billNo: "", error: "", startedAt: Date.now(), logTail: [] }); showNotice("线上递交已启动，卡片将全程显示进度"); }} />}
+    {submitTarget && <SubmitDialog line={submitTarget} userSettings={userSettings} records={records} printLog={printLog} unconfirmedPrintHashes={unconfirmedPrintHashes} onPrintConfirm={handlePrintConfirm} printerSummary={printerSummary} formalModel={formalModel} applicantName={userProfiles.find((profile) => profile.id === activeProfileId)?.profile.chineseName.trim() ?? ""} employeeId={userProfiles.find((profile) => profile.id === activeProfileId)?.profile.employeeId.trim() ?? ""} onClose={() => setSubmitTarget(null)} onPrint={handlePrint} onManualSubmit={handleManualSubmit} onSaveDelivery={saveLineDelivery} onSaveProject={saveLineProject} onSplitLine={(line, expenseIds) => splitLine(line, expenseIds, false)} onOnlineSubmitted={(lineId, jobId, title) => { setOnlineJob({ lineId, jobId, title: title ?? submitTarget.title, state: "running", step: "", progress: 0, billNo: "", error: "", startedAt: Date.now(), logTail: [] }); showNotice("线上递交已启动，卡片将全程显示进度"); }} />}
     {ruleLibraryOpen && <Suspense fallback={null}><RuleLibraryDialog onClose={() => setRuleLibraryOpen(false)} exchangeRates={formalModel?.exchangeRates} onUpdateExchangeRates={(rates) => { updateExchangeRates(rates); showNotice(`已保存 ${rates.length} 个手动汇率；未锁定汇率的费用已同步补齐`); }} onRefreshExchangeRates={async () => { const count = await refreshExchangeRates(); showNotice(`已在线更新 ${count} 个汇率缓存；未锁定汇率的费用已同步补齐`); return count; }} /></Suspense>}
-    {userProfilesOpen && <UserProfilesDialog profiles={userProfiles} activeId={activeProfileId} onClose={() => setUserProfilesOpen(false)} onCreate={createProfile} onEdit={editProfile} />}
+    {userProfilesOpen && (currentWorkspaceId
+      ? <WorkspaceSwitcher activeId={currentWorkspaceId} onClose={() => setUserProfilesOpen(false)} onEdit={() => editProfile(currentWorkspaceId!)} onLibrary={libraryStatus ? () => { setUserProfilesOpen(false); setDataLibraryOpen(true); } : undefined} />
+      : <UserProfilesDialog profiles={userProfiles} activeId={activeProfileId} onClose={() => setUserProfilesOpen(false)} onCreate={createProfile} onEdit={editProfile} onLibrary={libraryStatus ? () => { setUserProfilesOpen(false); setDataLibraryOpen(true); } : undefined} />)}
     {editingProfile && <UserProfileDialog profileId={editingProfile.id} profile={editingProfile.profile} onClose={() => setEditingProfileId("")} onSave={(profile, schoolSsoPassword, signature) => saveProfile(editingProfile.id, profile, schoolSsoPassword, signature)} onNotice={showNotice} />}
-    {newProfile && <UserProfileDialog profileId={newProfile.id} profile={newProfile.profile} onClose={() => setNewProfile(null)} onSave={async (profile, schoolSsoPassword, signature) => { await saveProfile(newProfile.id, profile, schoolSsoPassword, signature); setNewProfile(null); }} onNotice={showNotice} />}
+    {newProfile && <UserProfileDialog profileId={newProfile.id} profile={newProfile.profile} onClose={() => setNewProfile(null)} onSave={(profile, schoolSsoPassword, signature) => saveProfile(newProfile.id, profile, schoolSsoPassword, signature)} onNotice={showNotice} />}
     {trafficNoteTarget && (trafficNoteTarget.requirement.templateId === "rebooking-explanation"
       ? <RebookingNoteDialog line={trafficNoteTarget.line} records={records} settings={aiSettings} profileId={activeProfileId} signatureAvailable={Boolean(userProfiles.find((profile) => profile.id === activeProfileId)?.profile.signatureUpdated)} onClose={() => setTrafficNoteTarget(null)} onQueued={(jobId) => { const next = { ...trafficNoteJobs, [trafficNoteTarget.line.id]: jobId }; updateTrafficNoteJobs(next); showNotice("改签说明正在后台生成 PDF；完成后点击本卡片刷新图标"); }} />
       : <TrafficNoteDialog line={trafficNoteTarget.line} records={records} settings={aiSettings} profileId={activeProfileId} signatureAvailable={Boolean(userProfiles.find((profile) => profile.id === activeProfileId)?.profile.signatureUpdated)} onClose={() => setTrafficNoteTarget(null)} onQueued={(jobId) => { const next = { ...trafficNoteJobs, [trafficNoteTarget.line.id]: jobId }; updateTrafficNoteJobs(next); showNotice("交通情况说明正在后台生成 PDF；完成后点击本卡片刷新图标"); }} />)}
@@ -3656,10 +3729,11 @@ function App({ firstRunDelivery }: { firstRunDelivery?: LineDelivery }) {
       {evidenceSearchTarget && <EvidenceSearchDialog line={evidenceSearchTarget.line} requirement={evidenceSearchTarget.requirement} settings={aiSettings} onClose={() => setEvidenceSearchTarget(null)} onLinked={(path, metadata, name) => { updateMeta(path, metadata); void refresh(); showNotice(`已指定费用清单 ${name}`); }} />}
     {materialSearchOpen && <MaterialSearchDialog records={records} lines={state.lines} views={VIEWS} onClose={() => setMaterialSearchOpen(false)} />}
     <button type="button" className="app-version" title="应用版本" aria-haspopup="dialog" onClick={() => setReleaseNotesOpen(true)}>v{appVersion}</button>
-    {systemSettingsOpen && <Suspense fallback={null}><DiagnosticsDialog systemSettings onClose={() => setSystemSettingsOpen(false)} /></Suspense>}
+    {dataLibraryOpen && libraryStatus && <div className="dialog-backdrop" role="presentation" onMouseDown={() => setDataLibraryOpen(false)}><section className="new-line-dialog data-library-dialog" role="dialog" aria-modal="true" aria-labelledby="data-library-title" onMouseDown={(event) => event.stopPropagation()}><header><div><span>DATA LIBRARY</span><h2 id="data-library-title">数据目录与备份</h2></div><button type="button" className="icon-button" aria-label="关闭数据目录与备份" onClick={() => setDataLibraryOpen(false)}><X size={19} /></button></header><DataLibraryPanel status={libraryStatus} onChange={setLibraryStatus} /></section></div>}
+    {logHistoryOpen && <Suspense fallback={null}><LogHistoryDialog onClose={() => setLogHistoryOpen(false)} /></Suspense>}
     {releaseNotesOpen && <ReleaseNotesDialog version={appVersion} onClose={() => setReleaseNotesOpen(false)} />}
     {notice && <div className="toast"><CheckCircle2 size={17} />{notice}</div>}
-    {/* 调试终端暂不显示，反馈入口在系统设置。
+    {/* 调试终端暂不显示，反馈入口在历史日志。
     <TerminalConsole />
     */}
   </main>;

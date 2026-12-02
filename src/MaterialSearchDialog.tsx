@@ -4,6 +4,7 @@ import { ConvertedMaterialPreview } from "./ConvertedMaterialPreview";
 import { FilePreviewTrigger } from "./FilePreviewTrigger";
 import { materialSearchHighlights, materialSearchTerms, searchMaterials } from "./material-search";
 import { materialUrl } from "./store";
+import { workspacePath } from "./workspace-client";
 import type { ExpenseLine, ReceiptRecord, ViewId } from "./types";
 
 export function MaterialSearchDialog({ records, lines, views, onClose }: {
@@ -57,7 +58,7 @@ export function MaterialSearchDialog({ records, lines, views, onClose }: {
     </button>
   );
   const previewIsDirect = preview && ["pdf", "txt", "jpg", "jpeg", "png"].includes(preview.ext);
-  const previewSrc = preview && (previewIsDirect ? materialUrl(preview.path) : `/api/preview?path=${encodeURIComponent(preview.path)}`);
+  const previewSrc = preview && (previewIsDirect ? materialUrl(preview.path) : workspacePath(`/api/preview?path=${encodeURIComponent(preview.path)}`));
 
   return (
     <dialog ref={dialog} className="material-search-dialog" aria-labelledby={titleId} onClose={onClose}

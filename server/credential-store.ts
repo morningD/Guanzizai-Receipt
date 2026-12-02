@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -82,5 +82,30 @@ export function createCredentialStore(root: string, codeRoot: () => string) {
     }
   }
 
-  return { read, save, has };
+  // 迁移不能覆盖用户后来设置的新凭据；借助系统的独占创建保证并发时也不覆盖。
+  async function saveIfMissing(service: string, value: string): Promise<boolean> {
+    const bytes = Buffer.from(value, "utf8");
+    if (!bytes.length || bytes.length > maxSecretBytes) throw new Error("凭据内容为空或超出长度限制。");
+    if (await has(service)) return false;
+    if (process.platform !== "win32") {
+      try {
+        await execute("/usr/bin/security", ["add-generic-password", "-s", service, "-a", "观自在票据簿", "-w", value], { timeout: 4_000 });
+        return true;
+      } catch (error) {
+        if (await has(service)) return false;
+        throw error;
+      }
+    }
+    const target = protectedPath(root, service);
+    const encrypted = await windowsCredential(codeRoot(), "protect", service, bytes);
+    const temporary = `${target}.${randomUUID()}.tmp`;
+    await mkdir(path.dirname(target), { recursive: true });
+    try {
+      await writeFile(temporary, encrypted, { flag: "wx", mode: 0o600 });
+      try { await link(temporary, target); return true; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return false; throw error; }
+    } finally { await rm(temporary, { force: true }); }
+  }
+
+  return { read, save, has, saveIfMissing };
 }

@@ -2,11 +2,12 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { crc32 } from "node:zlib";
 import { expect, test, vi } from "vitest";
 import schoolFiles from "../scripts/portable/school-runtime.json";
 import { appDependencies, applyPreparedUpdate, pendingDirectory } from "../scripts/portable/update-layout.mjs";
-import { createAppUpdater } from "./app-update";
+import { createAppUpdater, createAppUpdateHandler } from "./app-update";
 
 const assetName = "Guanzizai-Receipt-v0.2.0-app.zip";
 const assetUrl = `https://github.com/morningD/Guanzizai-Receipt/releases/download/v0.2.0/${assetName}`;
@@ -105,6 +106,19 @@ test("开发模式只读取版本信息，不下载更新包", async () => {
   ]);
 });
 
+test("更新检查记录真实结果，日志不包含异常原文", async () => {
+  const events: string[] = [];
+  const response = { writeHead: () => undefined, end: () => undefined } as unknown as ServerResponse;
+  const request = { method: "POST" } as IncomingMessage;
+  await createAppUpdateHandler({ request: fakeRelease(), version: "0.1.0" }, (event) => events.push(event))(request, response);
+  expect(events).toEqual(["check-started", "development"]);
+  events.length = 0;
+  const failed = vi.fn<typeof fetch>(async () => { throw new Error("虚构敏感路径与令牌"); });
+  await createAppUpdateHandler({ request: failed, version: "0.1.0" }, (event) => events.push(event))(request, response);
+  expect(events).toEqual(["check-started", "check-failed"]);
+  expect(JSON.stringify(events)).not.toContain("虚构敏感路径与令牌");
+});
+
 test("在原程序目录启用新版，配置和原始票据逐字节保持一致", async () => {
   await workspace(async (install, data) => {
     for (const [name, bytes] of Object.entries({
@@ -147,6 +161,8 @@ test("哈希错误、越界文件或数据目录重叠时不替换现有程序",
     await expect(createAppUpdater({ ...base, request })()).rejects.toThrow("不允许");
     const hiddenData = fakeRelease(fixtureZip({ ...code, "dist/assets/receipt-lines.json": "{}" }));
     await expect(createAppUpdater({ ...base, request: hiddenData })()).rejects.toThrow("不允许");
+    const otherScopedPackage = fakeRelease(fixtureZip({ ...code, "node_modules/@opentelemetry/other/private.json": "{}" }));
+    await expect(createAppUpdater({ ...base, request: otherScopedPackage })()).rejects.toThrow("不允许");
     await expect(createAppUpdater({ ...base, request: fakeRelease(fixtureZip(code), "0".repeat(64)) })()).rejects.toThrow("SHA-256");
     const overlapRequest = fakeRelease();
     await expect(createAppUpdater({ ...base, dataRoot: path.join(install, "app"), request: overlapRequest })()).rejects.toThrow("重叠");

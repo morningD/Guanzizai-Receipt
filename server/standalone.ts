@@ -14,9 +14,6 @@ const dist = fileURLToPath(new URL("../", import.meta.url));
 const dataRoot = receiptDataRoot();
 const installRoot = process.env.RECEIPT_INSTALL_ROOT;
 const pairedInstall = installRoot && path.resolve(dist) === path.resolve(installRoot, appDirectory, "dist");
-const update = createAppUpdateHandler(pairedInstall ? { installRoot, dataRoot } : {});
-const dataLibrary = pairedInstall && installRoot && process.env.RECEIPT_DATA_LIBRARY === "1"
-  ? createDataLibraryApi(installRoot, dataRoot) : null;
 const accessToken = randomBytes(32).toString("hex");
 const sessionCookie = `receipt_local_session=${accessToken}`;
 const mime: Record<string, string> = {
@@ -35,8 +32,29 @@ await mkdir(path.join(dataRoot, "01_报销材料"), { recursive: true });
 // The compatibility middleware resolves legacy data-relative paths on import.
 process.env.RECEIPT_DATA_ROOT = dataRoot;
 process.env.RECEIPT_RUNTIME = "portable";
-const { createLocalMaterialsMiddleware, diagnostics } = await import("./local-materials");
+const { createLocalMaterialsMiddleware, diagnostics, deviceDiagnostics } = await import("./local-materials");
+const { createWorkspaceCatalog } = await import("./workspace-catalog");
+const { createWorkspaceDispatcher } = await import("./workspace-dispatch");
 const serveApi = createLocalMaterialsMiddleware();
+const workspaceCatalog = createWorkspaceCatalog(dataRoot);
+const workspaceDispatch = createWorkspaceDispatcher(dataRoot);
+const update = createAppUpdateHandler(pairedInstall ? { installRoot, dataRoot } : {}, (event) => deviceDiagnostics.record({ level: event === "check-failed" ? "error" : "info", scope: "update", event }));
+const dataLibrary = pairedInstall && installRoot && process.env.RECEIPT_DATA_LIBRARY === "1"
+  ? createDataLibraryApi(installRoot, dataRoot, ({ action, id }) => deviceDiagnostics.record({ level: "info", scope: "data-library", event: `${action}.scheduled`, operationId: id })) : null;
+try {
+  const raw = process.env.RECEIPT_STARTUP_EVENTS ?? "[]";
+  if (raw.length <= 4096) {
+    const events: unknown = JSON.parse(raw);
+    if (Array.isArray(events)) for (const item of events.slice(0, 3)) {
+      if (!item || typeof item !== "object") continue;
+      const { scope, event, operationId } = item as Record<string, unknown>;
+      if (scope === "data-library" && typeof event === "string" && /^(?:use|migrate|backup|restore)\.(?:completed|failed)$/.test(event) && typeof operationId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(operationId)) {
+        deviceDiagnostics.record({ level: event.endsWith(".failed") ? "error" : "info", scope, event, operationId });
+      } else if (scope === "update" && (event === "applied" || event === "failed")) deviceDiagnostics.record({ level: event === "failed" ? "error" : "info", scope, event });
+    }
+  }
+} catch { /* 无效启动日志不可影响业务启动 */ }
+delete process.env.RECEIPT_STARTUP_EVENTS;
 
 const server = createServer(async (request, response) => {
   const authority = `${host}:${request.socket.localPort}`;
@@ -69,8 +87,12 @@ const server = createServer(async (request, response) => {
       return;
     }
     if (url.pathname === "/api/app-update") {
-      await diagnostics.track(request, response, url.pathname, () => update(request, response));
+      await deviceDiagnostics.track(request, response, url.pathname, () => update(request, response));
       return;
+    }
+    if (url.pathname === "/api/workspaces") { await workspaceCatalog(request, response); return; }
+    if (url.pathname.startsWith("/workspace/")) {
+      await workspaceDispatch(request, response, () => response.writeHead(404).end()); return;
     }
     if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/materials/")) {
       await serveApi(request, response, () => response.writeHead(404).end());
@@ -109,5 +131,11 @@ server.listen(0, host, () => {
   });
 });
 
-process.on("SIGINT", () => server.close());
-process.on("SIGTERM", () => server.close());
+let closing = false;
+const closeServer = () => {
+  if (closing) return;
+  closing = true;
+  server.close(() => { void Promise.allSettled([diagnostics.flush(), deviceDiagnostics.flush(), serveApi.flushLogs(), workspaceDispatch.flushLogs()]); });
+};
+process.on("SIGINT", closeServer);
+process.on("SIGTERM", closeServer);

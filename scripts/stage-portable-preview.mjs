@@ -45,6 +45,7 @@ mkdirSync(path.join(app, "node_modules"));
 for (const name of appDependencies) {
   const source = path.join(root, "node_modules", name);
   const optionalWatcher = path.join(source, "node_modules", "fsevents");
+  mkdirSync(path.dirname(path.join(app, "node_modules", name)), { recursive: true });
   cpSync(source, path.join(app, "node_modules", name), {
     recursive: true,
     filter: (entry) => name !== "playwright" || entry !== optionalWatcher,

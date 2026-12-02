@@ -36,6 +36,16 @@ export type ClassificationNaming = {
   goodsName?: string;
 };
 
+/** 从规范文件名中提取具体品名，材料类别和通用凭证名称不能当作品名。 */
+export function goodsNameFromFilename(name: string, requirementLabel = ""): string {
+  const parts = name.replace(/\.[^.]+$/, "").split("_");
+  const generic = /^(账单|支付凭证|支付记录|费用清单|发票|收据|截图|行程单|订单|水单|购买截图|低值设备发票|低值设备购买截图|报账单|资产入账单|套餐价格截图|套餐价格|价格截图|产品页面截图|产品页面|支付记录截图|收据截图)$/;
+  const billNoLike = /^[A-Z]{2,6}\d{6,}$/;
+  const amountLike = /^(CNY|USD|SGD|EUR|JPY|HKD)[\d.]+$/i;
+  const candidates = /^\d{4}-\d{2}-\d{2}$/.test(parts[0] ?? "") ? parts.slice(2) : parts.slice(1);
+  return candidates.find((part) => part && part !== requirementLabel && !generic.test(part) && !billNoLike.test(part) && !amountLike.test(part) && !/^(?:[1-9]|1[0-2])月付款$/.test(part) && part.length <= 10) ?? "";
+}
+
 /**
  * AI 归类后的规范文件名：整体重新生成，旧文件名不参与（堆叠物理上不可能）。
  * 结构：日期_主体_类别_备注_金额.ext；自由备注也是本轮 AI 输出，非旧名残留。
@@ -49,7 +59,8 @@ export function automaticClassificationName(label: string, info: ClassificationN
   const safeCurrency = /^(CNY|USD|SGD|EUR|THB)$/i.test(info.currency ?? "") ? info.currency!.toUpperCase() : "";
   const amountPart = numericAmount && safeCurrency ? `${safeCurrency}${numericAmount}` : "";
   const safeNote = info.note ? filenamePart(info.note).slice(0, 24) : "";
-  const safeGoodsName = info.goodsName ? filenamePart(info.goodsName).slice(0, 12) : "";
+  const candidateGoodsName = info.goodsName ? filenamePart(info.goodsName).slice(0, 12) : "";
+  const safeGoodsName = candidateGoodsName === safeLabel || /^(支付凭证|支付记录|发票|收据|账单|截图)$/.test(candidateGoodsName) ? "" : candidateGoodsName;
   const paymentDate = validPaymentDate(info.paymentDate);
   const paymentMonth = paymentDate ? `${Number(paymentDate.slice(5, 7))}月付款` : "";
   return `${date}${[safeIssuer, safeGoodsName, safeLabel, paymentMonth, safeNote, amountPart].filter(Boolean).join("_") || safeLabel}${ext}`;

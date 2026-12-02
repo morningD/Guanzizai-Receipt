@@ -87,7 +87,10 @@ async function download(request: typeof fetch, url: string, target: string, size
 
 function allowedProgramPath(name: string, parts: string[], directory: boolean) {
   if (parts[0] === "node_modules") {
-    return directory && parts.length === 1 || appDependencies.includes(parts[1]);
+    if (parts.length === 1) return directory;
+    const relative = parts.slice(1).join("/");
+    return appDependencies.some((dependency) => relative === dependency || relative.startsWith(dependency + "/")
+      || directory && dependency.startsWith(relative + "/"));
   }
   if (directory) {
     return ["dist", "dist/assets", "dist/server", "dist/server/assets", "tools", "treasury_research", "licenses"].includes(name);
@@ -195,8 +198,9 @@ export function createAppUpdater(options: Options = {}) {
   };
 }
 
-export function createAppUpdateHandler(options: Options = {}) {
+export function createAppUpdateHandler(options: Options = {}, onEvent?: (event: "check-started" | "current" | "unavailable" | "development" | "pending" | "check-failed") => void) {
   const run = createAppUpdater(options);
+  const report = (event: Parameters<NonNullable<typeof onEvent>>[0]) => { try { onEvent?.(event); } catch { /* 日志故障不改变更新结果 */ } };
   return async (request: IncomingMessage, response: ServerResponse) => {
     const send = (status: number, data: unknown) => {
       response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -207,8 +211,12 @@ export function createAppUpdateHandler(options: Options = {}) {
       return;
     }
     try {
-      send(200, await run());
+      report("check-started");
+      const result = await run();
+      if (result.status === "current" || result.status === "unavailable" || result.status === "development" || result.status === "pending") report(result.status);
+      send(200, result);
     } catch (error) {
+      report("check-failed");
       send(502, { error: error instanceof Error ? error.message : "检查更新失败。" });
     }
   };

@@ -3,6 +3,7 @@ import { DataLibraryPanel, useDataLibrary } from "./DataLibraryPanel";
 import type { ReactNode } from "react";
 import type { FirstRunConfig } from "./first-run";
 import type { LineDelivery } from "./types";
+import { collegePresets } from "./settings";
 
 const DiagnosticsDialog = lazy(() => import("./DiagnosticsDialog"));
 
@@ -12,6 +13,9 @@ export function FirstRun({ children }: { children: (delivery: LineDelivery) => R
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [presetId, setPresetId] = useState("general");
+  const [organization, setOrganization] = useState("");
+  const [delivery, setDelivery] = useState<LineDelivery>({ campus: "", approver: "", printByFinance: false });
 
   const readConfig = () => {
     setError("");
@@ -46,7 +50,7 @@ export function FirstRun({ children }: { children: (delivery: LineDelivery) => R
     <form className="new-line-dialog first-run-dialog" onSubmit={(event) => {
       event.preventDefault();
       const values = new FormData(event.currentTarget);
-      void complete({ ...Object.fromEntries(values), printByFinance: values.has("printByFinance") });
+      void complete({ ...Object.fromEntries(values), presetId, printByFinance: values.has("printByFinance") });
     }}>
       <header><h2>首次配置</h2></header>
       {config ? <>
@@ -55,11 +59,18 @@ export function FirstRun({ children }: { children: (delivery: LineDelivery) => R
           <summary>选择数据目录或迁移旧库</summary>
           <DataLibraryPanel status={library} onChange={setLibrary} />
         </details>}
+        <label>配置预设<select value={presetId} onChange={(event) => {
+          const preset = collegePresets.find((item) => item.id === event.target.value) ?? collegePresets[0];
+          setPresetId(preset.id);
+          setOrganization(preset.organization);
+          setDelivery({ ...preset.delivery });
+        }}>{collegePresets.map((preset) => <option value={preset.id} key={preset.id}>{preset.label}</option>)}</select></label>
+        <p>预设提供可修改的建议值，请核对投递校区和协同审批人。</p>
         <label>姓名<input name="chineseName" autoComplete="name" maxLength={120} /></label>
-        <label>学院或部门<input name="organization" maxLength={120} /></label>
-        <label>常用投递校区<select name="campus" defaultValue=""><option value="">稍后选择</option><option>普陀校区</option><option>闵行校区</option></select></label>
-        <label>协同审批人<input name="approver" placeholder="工号/姓名" maxLength={120} /></label>
-        <label className="signature-option"><input type="checkbox" name="printByFinance" />委托财务打印</label>
+        <label>学院或部门<input name="organization" maxLength={120} value={organization} onChange={(event) => setOrganization(event.target.value)} /></label>
+        <label>常用投递校区<select name="campus" value={delivery.campus} onChange={(event) => setDelivery({ ...delivery, campus: event.target.value as LineDelivery["campus"] })}><option value="">稍后选择</option><option>普陀校区</option><option>闵行校区</option></select></label>
+        <label>协同审批人<input name="approver" placeholder="工号/姓名" maxLength={120} value={delivery.approver} onChange={(event) => setDelivery({ ...delivery, approver: event.target.value })} /></label>
+        <label className="signature-option"><input type="checkbox" name="printByFinance" checked={delivery.printByFinance} onChange={(event) => setDelivery({ ...delivery, printByFinance: event.target.checked })} />委托财务打印</label>
         <p>进入票据簿后，可使用「用户资料」配置并验证学校账号。</p>
         {error && <p role="alert">{error}</p>}
         <footer>

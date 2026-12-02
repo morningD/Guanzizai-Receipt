@@ -18,7 +18,7 @@ const dataFiles = new Set([
 ]);
 const workspaceSettings = new Set([
   ".guanzizai/first-run.json", ".guanzizai/print-settings.json", ".guanzizai/print-log.json",
-  ".guanzizai/user-profiles/profiles.json",
+  ".guanzizai/user-profiles/profiles.json", ".guanzizai/ai-settings.json", ".guanzizai/workspaces.json", ".guanzizai/workspace-sharing.json",
 ]);
 
 /** @typedef {{ action: "use"|"migrate"|"backup"|"restore", source: string, destination: string, id: string }} DataOperation */
@@ -116,8 +116,19 @@ export async function prepareDataOperation(input, active, install) {
   return { action, source, destination, id: randomUUID() };
 }
 
-/** @param {string} rel @param {boolean} directory */
-function allowedLibraryEntry(rel, directory) {
+/** @param {string} rel @param {boolean} directory @param {boolean} [withinWorkspace] */
+function allowedLibraryEntry(rel, directory, withinWorkspace = false) {
+  if (!withinWorkspace) {
+    if (rel === ".guanzizai/device-ai") return directory;
+    const deviceAi = /^\.guanzizai\/device-ai\/(device-[a-f0-9]{32})(?:\/(.+))?$/.exec(rel);
+    if (deviceAi) {
+      if (!deviceAi[2] || deviceAi[2] === ".guanzizai") return directory;
+      return !directory && deviceAi[2] === ".guanzizai/ai-settings.json";
+    }
+    if (rel === ".guanzizai/workspaces") return directory;
+    const workspace = /^\.guanzizai\/workspaces\/(profile-default|user-[a-z0-9-]{1,100})(?:\/(.+))?$/.exec(rel);
+    if (workspace) return workspace[2] ? allowedLibraryEntry(workspace[2], directory, true) : directory;
+  } else if (rel === ".guanzizai/workspaces.json" || rel === ".guanzizai/workspace-sharing.json" || rel === ".guanzizai/workspaces" || rel.startsWith(".guanzizai/workspaces/")) return false;
   if (rel === materials || rel.startsWith(materials + "/")) {
     return !rel.split("/").some((part) => part.startsWith(".") || part === "Thumbs.db");
   }
@@ -152,7 +163,9 @@ async function copyEntries(root, directory, output, result) {
   for (const entry of (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
     const file = path.join(directory, entry.name);
     const rel = path.relative(root, file).split(path.sep).join("/");
-    if (entry.isSymbolicLink() && !rel.startsWith(materials + "/") && allowedLibraryEntry(rel, true)) {
+    const workspacePrefix = /^\.guanzizai\/workspaces\/(?:profile-default|user-[a-z0-9-]{1,100})\//.exec(rel)?.[0] ?? "";
+    const materialPrefix = workspacePrefix + materials + "/";
+    if (entry.isSymbolicLink() && !rel.startsWith(materialPrefix) && allowedLibraryEntry(rel, true)) {
       throw new Error("数据子目录是链接，请先恢复为普通目录");
     }
     if (!allowedLibraryEntry(rel, entry.isDirectory())) continue;
@@ -162,10 +175,10 @@ async function copyEntries(root, directory, output, result) {
       continue;
     }
     let source = file;
-    if (entry.isSymbolicLink() && rel.startsWith(materials + "/")) {
+    if (entry.isSymbolicLink() && rel.startsWith(materialPrefix)) {
       source = await realpath(file);
       const sourceRel = path.relative(root, source).split(path.sep).join("/");
-      if (!contains(path.join(root, materials), source) || !allowedLibraryEntry(sourceRel, false) || !(await lstat(source)).isFile()) {
+      if (!contains(path.join(root, workspacePrefix, materials), source) || !allowedLibraryEntry(sourceRel, false) || !(await lstat(source)).isFile()) {
         throw new Error("材料引用指向库外、隐藏文件或不是普通文件");
       }
     } else if (!entry.isFile()) throw new Error("数据目录包含无法安全复制的文件");

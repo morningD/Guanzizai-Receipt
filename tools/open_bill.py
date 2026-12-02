@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import datetime
 import json
+import os
 import signal
 import sys
 from pathlib import Path
@@ -27,13 +28,14 @@ ROOT = DATA_ROOT
 sys.path.insert(0, str(APP_ROOT / "treasury_research"))
 from fetch_bill_status import HOME_URL, SESSION_PATH, ensure_login, open_history_grid, open_inflight_grid  # noqa: E402
 
-LOG_PATH = Path("/tmp/guanzizai_open_bill.log")
+LOG_PATH = DATA_ROOT / ".guanzizai" / "logs" / "open_bill.log" if os.environ.get("RECEIPT_WORKSPACE_PROFILE_ID") else Path("/tmp/guanzizai_open_bill.log")
 
 
 def log(message: str) -> None:
     line = f"[{datetime.datetime.now().isoformat(timespec='seconds')}] {message}"
     print(line, flush=True)
     try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         with LOG_PATH.open("a") as f:
             f.write(line + "\n")
     except OSError:

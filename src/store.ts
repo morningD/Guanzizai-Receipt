@@ -19,12 +19,14 @@ import { inferExpenseClassification } from "./expense-taxonomy";
 import { upgradeLineRequirements } from "./node-registry";
 import { lineBillNos, mergeTreasurySnapshot, restoreArchiveDestination } from "./treasury-sync";
 import { emptyFormalModel, migrateLegacyState, reconcileFormalModel, stripPreapprovalArtifacts, type ExchangeRateCache, type FormalModelState } from "./formal-model";
+import { currentWorkspaceId, workspacePath, workspaceStorageKey } from "./workspace-client";
 
 const portable = import.meta.env.MODE === "portable";
-const STORAGE_KEY = portable ? "ecnu-receipt-desk:portable:v1" : "ecnu-receipt-desk:v1";
-const initialLines = portable ? [] : DEFAULT_LINES;
-const initialMetadata = portable ? {} : INITIAL_METADATA;
-const initialBatches = portable ? [] : DEFAULT_BATCHES;
+const serverAuthoritative = portable || Boolean(currentWorkspaceId);
+const STORAGE_KEY = workspaceStorageKey(portable ? "ecnu-receipt-desk:portable:v1" : "ecnu-receipt-desk:v1");
+const initialLines = portable || currentWorkspaceId ? [] : DEFAULT_LINES;
+const initialMetadata = portable || currentWorkspaceId ? {} : INITIAL_METADATA;
+const initialBatches = portable || currentWorkspaceId ? [] : DEFAULT_BATCHES;
 
 const emptyState: PersistedState = {
   metadata: initialMetadata,
@@ -80,7 +82,7 @@ function loadState(): PersistedState {
 function inferCategory(material: MaterialFile): ReceiptCategory {
   const value = `${material.path} ${material.name}`.toLowerCase();
   if (
-    TRAVEL_CASES.some(
+    !currentWorkspaceId && TRAVEL_CASES.some(
       (item) =>
         (item.folder && material.path.startsWith(`${item.folder}/`)) ||
         item.match?.test(value),
@@ -158,7 +160,7 @@ export function backfillClassifiedMetadata(
   for (const [path, nodeId] of nodeByPath) {
     if (!nodeId || !livePaths.has(path)) continue;
     const meta = next[path];
-    if (meta?.classifiedRequirementId === nodeId) continue;
+    if (meta?.classificationSource === "manual" || meta?.classifiedRequirementId === nodeId) continue;
     next[path] = { ...meta, classifiedRequirementId: nodeId, classifiedWorkflowNodeId: nodeId };
     changed = true;
   }
@@ -222,10 +224,10 @@ export function isRequirementComplete(
 }
 
 export function materialUrl(filePath: string) {
-  return `/materials/${filePath
+  return workspacePath(`/materials/${filePath
     .split("/")
     .map((segment) => encodeURIComponent(segment))
-    .join("/")}`;
+    .join("/")}`);
 }
 
 export function useReceiptStore() {
@@ -237,10 +239,12 @@ export function useReceiptStore() {
   const serverMergeDoneRef = useRef(false);
   const refreshRef = useRef<(() => void) | null>(null);
   const [state, setState] = useState<PersistedState>(loadState);
+  const removedPathsRef = useRef(state.removedPaths ?? {});
+  removedPathsRef.current = state.removedPaths ?? {};
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [formalModel, setFormalModel] = useState<FormalModelState | null>(null);
-  const [libraryHydrated, setLibraryHydrated] = useState(!portable);
+  const [libraryHydrated, setLibraryHydrated] = useState(!serverAuthoritative);
   // 服务器权威行清单：reconcile model.sets 时过滤本地静态默认集（acm/chongqing 等归档样例只存 localStorage，
   // 服务器 PUT 会再过滤——不过滤则 16↔18 每轮摆动循环写盘）
   const serverLineIdsRef = useRef<Set<string>>(new Set());
@@ -323,9 +327,9 @@ export function useReceiptStore() {
         const [linesRes, metaRes, modelRes] = await Promise.all([
           fetch('/api/receipt-lines'),
           fetch('/api/receipt-meta'),
-          portable ? fetch('/api/model-state') : Promise.resolve(null),
+          serverAuthoritative ? fetch('/api/model-state') : Promise.resolve(null),
         ]);
-        if (portable) {
+        if (serverAuthoritative) {
           if (!modelRes?.ok || (!linesRes.ok && linesRes.status !== 404) || (!metaRes.ok && metaRes.status !== 404)) return;
           const models = await modelRes.json() as { model?: FormalModelState | null };
           const linesBody = linesRes.ok ? await linesRes.json() as { lines?: ExpenseLine[]; removedIds?: string[] } : {};
@@ -376,7 +380,7 @@ export function useReceiptStore() {
           ]);
         }
         serverMergeDoneRef.current = true;
-      } catch { if (!portable) serverMergeDoneRef.current = true; /* 读取失败时保留服务器快照。 */ }
+      } catch { if (!serverAuthoritative) serverMergeDoneRef.current = true; /* 读取失败时保留服务器快照。 */ }
     })();
     // 定期对齐（2026-09-19）：登记字段（elabBills/treasuryBillNo/status/folder）以服务器为准——
     // 拆分迁移/registry 剥离/别的窗口的修改，30s 内自动同步到所有打开的窗口（旧快照洗数据问题的最终解）。
@@ -879,7 +883,18 @@ export function useReceiptStore() {
           throw new Error(body.error ?? `无法导入 ${file.name}`);
         }
         const body = (await response.json()) as { path?: string; duplicate?: boolean };
-        // 服务端内容去重：同票据集已有相同文件（SHA-256 一致）时不再收录，仅提示已存在的路径。
+        // 磁盘上的重复文件若曾从当前视图移除，应恢复已有文件并重新走用户所选材料项。
+        if (body.duplicate && body.path && removedPathsRef.current[body.path]) {
+          const restoredPath = body.path;
+          const { [restoredPath]: _restored, ...remaining } = removedPathsRef.current;
+          removedPathsRef.current = remaining;
+          setState((current) => {
+            const { [restoredPath]: _removed, ...removedPaths } = current.removedPaths ?? {};
+            return { ...current, removedPaths };
+          });
+          importedPaths.push(restoredPath);
+          continue;
+        }
         if (body.duplicate) {
           duplicates.push(file.name);
           continue;

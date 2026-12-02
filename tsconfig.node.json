@@ -31,6 +31,7 @@
     "src/treasury-sync.ts",
     "src/filename-utils.ts",
     "src/trace.ts",
+    "src/log-display.ts",
     "src/log-settings.ts",
     "src/df.ts",
     "src/labor.ts",
@@ -42,6 +43,8 @@
     "src/reimbursement-policy.ts",
     "src/types.ts",
     "src/user-profile.ts",
-    "src/workflows.ts"
+    "src/workspace-client.ts",
+    "src/workflows.ts",
+    "src/settings.ts"
   ]
 }

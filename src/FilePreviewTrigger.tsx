@@ -3,6 +3,7 @@ import { FolderSearch } from "lucide-react";
 import { useState } from "react";
 import { calculatePreviewPosition } from "./preview-position";
 import { materialUrl } from "./store";
+import { workspacePath } from "./workspace-client";
 import type { ReceiptRecord } from "./types";
 
 export function FilePreviewTrigger({ file, label = "定位", onOpen }: {
@@ -14,7 +15,7 @@ export function FilePreviewTrigger({ file, label = "定位", onOpen }: {
   const isImage = ["jpg", "jpeg", "png"].includes(file.ext);
   const isText = file.ext === "txt" || file.ext === "ofd";
   const hasThumbnail = ["pdf", "doc", "docx"].includes(file.ext) || Boolean(onOpen && ["xlsx", "pptx"].includes(file.ext));
-  const previewUrl = isImage || file.ext === "txt" ? materialUrl(file.path) : `/api/preview?path=${encodeURIComponent(file.path)}`;
+  const previewUrl = isImage || file.ext === "txt" ? materialUrl(file.path) : workspacePath(`/api/preview?path=${encodeURIComponent(file.path)}`);
   const reveal = async () => {
     const response = await fetch(`/api/reveal?path=${encodeURIComponent(file.path)}`, { method: "POST" });
     if (!response.ok) console.error("无法在文件管理器中显示材料");

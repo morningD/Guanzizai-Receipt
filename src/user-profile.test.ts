@@ -24,6 +24,24 @@ describe("用户资料", () => {
     expect(localStorage.getItem(ACTIVE_USER_PROFILE_KEY)).not.toContain("password");
   });
 
+  it("每个窗口保留各自的当前用户，刷新不受其他窗口切换影响", () => {
+    const first = new Map<string, string>();
+    const second = new Map<string, string>();
+    const activate = (store: Map<string, string>) => Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: { getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => store.set(key, value) } });
+    try {
+      activate(first);
+      saveActiveUserProfileId("user-a");
+      activate(second);
+      expect(loadActiveUserProfileId()).toBe("user-a");
+      saveActiveUserProfileId("user-b");
+      activate(first);
+      expect(loadActiveUserProfileId()).toBe("user-a");
+      activate(second);
+      expect(loadActiveUserProfileId()).toBe("user-b");
+    } finally { Reflect.deleteProperty(globalThis, "sessionStorage"); }
+  });
+
+
   it("保留子会员与其主会员的关联", () => {
     saveUserProfiles([{
       id: "user-a",

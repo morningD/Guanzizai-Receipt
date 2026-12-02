@@ -60,6 +60,8 @@ describe("本机数据管理", () => {
   it("备份恢复校验哈希，失败时保留当前库，成功后使用新目录", async () => {
     const filename = "01_报销材料/发票.txt";
     await put(active, filename, "虚构票据");
+    const settings = { settingsVersion: 1, presetId: "general", campus: "闵行校区", approver: "00000000/示例", printByFinance: false };
+    await put(active, ".guanzizai/first-run.json", settings);
     const backup = path.join(root, "备份");
     const pending = await prepareDataOperation({ action: "backup", destination: backup }, active, install);
     expect(await applyPendingDataOperation(install, { pending }, active)).toBe(active);
@@ -73,7 +75,56 @@ describe("本机数据管理", () => {
     await put(backup, filename, "虚构票据");
     expect(await applyPendingDataOperation(install, { pending: restore }, active)).toBe(await realpath(restored));
     expect(await readFile(path.join(restored, filename), "utf8")).toBe("虚构票据");
+    expect(JSON.parse(await readFile(path.join(restored, ".guanzizai/first-run.json"), "utf8"))).toEqual(settings);
     expect((await readDataSettings(install)).directory).toBe(await realpath(restored));
+  });
+
+  it("备份和恢复多个工作空间的数据与配置，排除凭据和登录态", async () => {
+    const workspace = ".guanzizai/workspaces/user-other";
+    const files = {
+      ".guanzizai/workspaces.json": { version: 1, legacyOwnerId: "user-owner", profiles: [{ profileId: "user-owner", credentialNamespace: "a".repeat(32) }, { profileId: "user-other", credentialNamespace: "b".repeat(32) }] },
+      ".guanzizai/workspace-sharing.json": { version: 1, aiOwnerId: `device-${"c".repeat(32)}` },
+      [`.guanzizai/device-ai/device-${"c".repeat(32)}/.guanzizai/ai-settings.json`]: { backend: "api", model: "device-fixture" },
+      [`${workspace}/01_报销材料/10_办理中/票据.txt`]: "用户二票据",
+      [`${workspace}/data/receipt-lines.json`]: { lines: [{ id: "set-two" }] },
+      [`${workspace}/data/receipt-meta.json`]: { metadata: { "票据.txt": { amount: 12 } } },
+      [`${workspace}/.guanzizai/first-run.json`]: { settingsVersion: 2, profiles: {} },
+      [`${workspace}/.guanzizai/ai-settings.json`]: { backend: "api", model: "fixture" },
+      [`${workspace}/.guanzizai/user-profiles/user-other/signature.png`]: "虚构签名",
+    };
+    for (const [name, value] of Object.entries(files)) await put(active, name, value);
+    await put(active, `${workspace}/.guanzizai/credentials/secret.dpapi`, "不能备份");
+    await put(active, `.guanzizai/device-ai/device-${"c".repeat(32)}/.guanzizai/credentials/secret.dpapi`, "不能备份");
+    await put(active, `${workspace}/.guanzizai/cli/example/codex/auth.json`, "不能备份 CLI 凭据");
+    await put(active, ".guanzizai/cli/owner/codex/auth.json", "不能备份旧用户 CLI 凭据");
+    await put(active, `${workspace}/.guanzizai/user-profiles/user-other/school/session.json`, "不能备份");
+    await put(active, `${workspace}/data/df/session.json`, "不能备份");
+    const backup = path.join(root, "多用户备份");
+    const pending = await prepareDataOperation({ action: "backup", destination: backup }, active, install);
+    expect(await applyPendingDataOperation(install, { pending }, active)).toBe(active);
+    const restored = path.join(root, "多用户恢复");
+    const restore = await prepareDataOperation({ action: "restore", source: backup, destination: restored }, active, install);
+    expect(await applyPendingDataOperation(install, { pending: restore }, active)).toBe(await realpath(restored));
+    for (const [name, value] of Object.entries(files)) expect(await readFile(path.join(restored, name), "utf8")).toBe(typeof value === "string" ? value : JSON.stringify(value));
+    for (const name of [".guanzizai/credentials/secret.dpapi", ".guanzizai/cli/example/codex/auth.json", ".guanzizai/user-profiles/user-other/school/session.json", "data/df/session.json"]) await expect(stat(path.join(restored, workspace, name))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(path.join(restored, ".guanzizai/cli/owner/codex/auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.skipIf(process.platform === "win32")("工作空间备份允许本用户材料引用但拒绝跨用户引用", async () => {
+    const first = ".guanzizai/workspaces/user-a/01_报销材料";
+    const second = ".guanzizai/workspaces/user-b/01_报销材料";
+    await put(active, `${first}/原件.txt`, "用户甲");
+    await put(active, `${second}/原件.txt`, "用户乙");
+    await symlink("原件.txt", path.join(active, first, "本用户引用.txt"));
+    const backup = path.join(root, "用户备份");
+    const pending = await prepareDataOperation({ action: "backup", destination: backup }, active, install);
+    expect(await applyPendingDataOperation(install, { pending }, active)).toBe(active);
+    expect(await readFile(path.join(backup, first, "本用户引用.txt"), "utf8")).toBe("用户甲");
+    await symlink(path.join(active, second, "原件.txt"), path.join(active, first, "跨用户引用.txt"));
+    const rejected = await prepareDataOperation({ action: "backup", destination: path.join(root, "拒绝的备份") }, active, install);
+    expect(await applyPendingDataOperation(install, { pending: rejected }, active)).toBe(active);
+    expect((await readDataSettings(install)).last?.status).toBe("failed");
+    expect((await readDataSettings(install)).last?.error).toContain("材料引用指向库外");
   });
 
   it("拒绝程序目录、已有的备份目标及并发使用同一数据目录", async () => {

@@ -27,7 +27,7 @@ from pathlib import Path
 from playwright.async_api import async_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-from receipt_runtime import DATA_ROOT, launch_chromium, school_session, windows_school_credentials
+from receipt_runtime import DATA_ROOT, launch_chromium, school_session, windows_school_credentials, workspace_school_credentials
 
 HOME_URL = "https://treasury.ecnu.edu.cn/WFManager/home2.jsp"
 SESSION_PATH = school_session("treasury")
@@ -77,7 +77,7 @@ def _remark_matches(title: str, remark: str) -> bool:
 
 
 def credentials() -> tuple[str, str]:
-    configured = windows_school_credentials()
+    configured = workspace_school_credentials() or windows_school_credentials()
     if configured is not None:
         return configured
     user = keychain("ecnu_sso", "ECNU SSO Login")

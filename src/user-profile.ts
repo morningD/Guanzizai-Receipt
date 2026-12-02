@@ -1,3 +1,5 @@
+import { currentWorkspaceId, workspaceStorageKey } from "./workspace-client";
+
 export type MembershipProfile = { id: string; organization: string; website: string; parentId: string; parentName?: string; number: string; level: string; status: string; effectiveDate: string; validUntil: string };
 
 export type UserProfile = {
@@ -81,7 +83,7 @@ function hasProfileData(profile: UserProfile) {
 
 export function loadUserProfiles(): UserProfileRecord[] {
   try {
-    const rawProfiles = localStorage.getItem(USER_PROFILES_KEY);
+    const rawProfiles = localStorage.getItem(workspaceStorageKey(USER_PROFILES_KEY));
     if (rawProfiles !== null) {
       const saved = JSON.parse(rawProfiles) as unknown;
       if (Array.isArray(saved)) {
@@ -91,7 +93,7 @@ export function loadUserProfiles(): UserProfileRecord[] {
   } catch { /* migrate legacy data below */ }
 
   try {
-    const legacy = normalizeProfile(JSON.parse(localStorage.getItem(USER_PROFILE_KEY) ?? "{}"));
+    const legacy = normalizeProfile(JSON.parse(localStorage.getItem(workspaceStorageKey(USER_PROFILE_KEY)) ?? "{}"));
     return hasProfileData(legacy) ? [{ id: "profile-default", profile: legacy, updatedAt: "" }] : [];
   } catch {
     return [];
@@ -99,11 +101,27 @@ export function loadUserProfiles(): UserProfileRecord[] {
 }
 
 export function saveUserProfiles(profiles: UserProfileRecord[]) {
-  localStorage.setItem(USER_PROFILES_KEY, JSON.stringify(profiles));
+  localStorage.setItem(workspaceStorageKey(USER_PROFILES_KEY), JSON.stringify(profiles));
 }
 
-export function loadActiveUserProfileId() { return localStorage.getItem(ACTIVE_USER_PROFILE_KEY) ?? ""; }
-export function saveActiveUserProfileId(id: string) { localStorage.setItem(ACTIVE_USER_PROFILE_KEY, id); }
+export function loadActiveUserProfileId() {
+  if (currentWorkspaceId) return currentWorkspaceId;
+  try {
+    const selected = sessionStorage.getItem(ACTIVE_USER_PROFILE_KEY);
+    if (selected !== null) return selected;
+    const fallback = localStorage.getItem(ACTIVE_USER_PROFILE_KEY) ?? "";
+    sessionStorage.setItem(ACTIVE_USER_PROFILE_KEY, fallback);
+    return fallback;
+  } catch { return localStorage.getItem(ACTIVE_USER_PROFILE_KEY) ?? ""; }
+}
+export function saveActiveUserProfileId(id: string) {
+  if (currentWorkspaceId) {
+    if (id !== currentWorkspaceId) throw new Error("切换用户需要重新打开工作空间");
+    return;
+  }
+  try { sessionStorage.setItem(ACTIVE_USER_PROFILE_KEY, id); } catch { /* 非浏览器环境沿用本地默认 */ }
+  localStorage.setItem(ACTIVE_USER_PROFILE_KEY, id);
+}
 
 export function createUserProfile(): UserProfileRecord {
   return { id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, profile: emptyUserProfile(), updatedAt: new Date().toISOString() };

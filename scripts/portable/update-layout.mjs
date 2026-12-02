@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 export const appDirectory = "app";
-export const appDependencies = ["playwright", "playwright-core", "yauzl", "pend"];
+export const appDependencies = ["playwright", "playwright-core", "yauzl", "pend", "pinyin-pro", "@opentelemetry/api", "@opentelemetry/context-async-hooks", "@opentelemetry/sdk-trace", "@opentelemetry/sdk-logs", "@opentelemetry/core", "@opentelemetry/resources", "@opentelemetry/semantic-conventions"];
 export const pendingDirectory = ".receipt-update-pending";
 
 export function receiptDataRoot() {

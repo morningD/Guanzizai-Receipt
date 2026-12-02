@@ -16,9 +16,14 @@
     "test:portable-preview": "node scripts/smoke-portable-preview.mjs"
   },
   "dependencies": {
+    "@opentelemetry/api": "1.10.0",
+    "@opentelemetry/context-async-hooks": "3.1.1",
+    "@opentelemetry/sdk-logs": "3.1.1",
+    "@opentelemetry/sdk-trace": "3.1.1",
     "@vitejs/plugin-react": "^5.0.4",
     "@xyflow/react": "^12.11.2",
     "lucide-react": "^0.468.0",
+    "pinyin-pro": "^3.29.5",
     "playwright": "^1.62.1",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",

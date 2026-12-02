@@ -78,10 +78,13 @@ export type ReceiptMeta = {
   /** 图谱化分类 ID；与旧的 classifiedRequirementId 兼容读取。 */
   classifiedWorkflowNodeId?: string;
   classificationReason?: string;
+  classificationSource?: "manual";
   feeScheduleReferencedAt?: string;
 };
 
 export type ClassificationAssignment = {
+  recognitionIncomplete?: boolean;
+  classificationSource?: "manual";
   path: string;
   requirementId: string;
   reason?: string;

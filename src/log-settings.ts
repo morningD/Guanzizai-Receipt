@@ -6,7 +6,7 @@ export type DeveloperLogSettings = {
   maxMiB: number;
 };
 
-export const defaultDeveloperLogSettings: DeveloperLogSettings = { level: "debug", maxMiB: 32 };
+export const defaultDeveloperLogSettings: DeveloperLogSettings = { level: "debug", maxMiB: 64 };
 
 export function parseDeveloperLogSettings(value: unknown): DeveloperLogSettings | null {
   if (!value || typeof value !== "object") return null;

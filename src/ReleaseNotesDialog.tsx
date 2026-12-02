@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { X } from "lucide-react";
+import { Github, Star, X } from "lucide-react";
 import notes from "../docs/RELEASE_NOTES.md?raw";
 import { renderMarkdownToHtml } from "./mini-markdown";
+import { visibleReleaseNotes } from "./release-notes";
 
 const publicRepository = "https://github.com/morningD/Guanzizai-Receipt";
 
@@ -35,18 +36,18 @@ export function ReleaseNotesDialog({ version, onClose }: { version: string; onCl
 
   return <dialog ref={dialog} className="treasury-detail-dialog" aria-labelledby={title} onClose={onClose}
     onClick={(event) => { if (event.target === event.currentTarget) dialog.current?.close(); }}>
-    <header className="treasury-detail-header">
-      <h2 id={title}>版本说明 · v{version}</h2>
-      <button type="button" className="icon-button" aria-label="关闭版本说明" onClick={() => dialog.current?.close()}><X size={20} /></button>
+    <header className="treasury-detail-header release-notes-header">
+      <div><span className="dialog-kicker">RELEASE NOTES</span><h2 id={title}>版本说明 · v{version}</h2></div>
+      <div className="release-notes-header-actions"><a className="release-notes-github" href={publicRepository} target="_blank" rel="noopener noreferrer" aria-label="前往 GitHub 为项目加星"><Github size={17} aria-hidden="true" /><span className="release-notes-github-name">GitHub</span><span className="release-notes-star"><Star size={14} aria-hidden="true" /> Star</span></a>
+        <button type="button" className="icon-button" aria-label="关闭版本说明" onClick={() => dialog.current?.close()}><X size={20} /></button></div>
     </header>
-    <div className="treasury-detail-body">
+    <div className="release-notes-body">
       <section>
-        <div dangerouslySetInnerHTML={{ __html: renderMarkdownToHtml(notes) }} />
-        <p><a href={publicRepository} target="_blank" rel="noreferrer">GitHub 公共仓库</a></p>
-        {status && <p role="status">{status}</p>}
-        <button type="button" className="quiet-button" disabled={checking} onClick={() => void update()}>
+        <div className="release-notes-content" dangerouslySetInnerHTML={{ __html: renderMarkdownToHtml(visibleReleaseNotes(notes, import.meta.env.DEV)) }} />
+        <div className="release-notes-actions"><button type="button" className="quiet-button" disabled={checking} onClick={() => void update()}>
           {checking ? "正在检查更新…" : "检查并更新"}
-        </button>
+        </button></div>
+        {status && <p className="release-notes-status" role="status">{status}</p>}
       </section>
     </div>
   </dialog>;

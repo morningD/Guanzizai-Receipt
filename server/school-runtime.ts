@@ -34,8 +34,17 @@ export function schoolScript(script: string) {
   return path.join(schoolCodeRoot(), script);
 }
 
-function runtimeEnvironment(root: string) {
+export type SchoolWorkspace = { profileId: string; credentialNamespace: string };
+
+function runtimeEnvironment(root: string, workspace?: SchoolWorkspace) {
   const env: NodeJS.ProcessEnv = { ...process.env, RECEIPT_DATA_ROOT: root, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" };
+  delete env.RECEIPT_WORKSPACE_PROFILE_ID;
+  delete env.RECEIPT_WORKSPACE_CREDENTIAL_NAMESPACE;
+  if (workspace) {
+    if (!/^(?:user-[a-z0-9-]{1,100}|profile-default)$/.test(workspace.profileId) || !/^[a-z0-9-]{1,100}$/.test(workspace.credentialNamespace)) throw new Error("学校运行环境的工作空间身份无效。");
+    env.RECEIPT_WORKSPACE_PROFILE_ID = workspace.profileId;
+    env.RECEIPT_WORKSPACE_CREDENTIAL_NAMESPACE = workspace.credentialNamespace;
+  }
   const bundled = bundledSchoolPython();
   if (bundled) {
     for (const key of Object.keys(env)) {
@@ -47,9 +56,9 @@ function runtimeEnvironment(root: string) {
   return env;
 }
 
-export function startSchoolScript(root: string, script: string, args: string[], quiet = false) {
+export function startSchoolScript(root: string, script: string, args: string[], quiet = false, workspace?: SchoolWorkspace) {
   const child = spawn(schoolPython(), ["-u", schoolScript(script), ...args], {
-    cwd: root, env: runtimeEnvironment(root),
+    cwd: root, env: runtimeEnvironment(root, workspace),
   });
   // Missing Python is reported through the normal process completion path.
   child.on("error", () => undefined);
@@ -60,14 +69,14 @@ export function startSchoolScript(root: string, script: string, args: string[], 
   return child;
 }
 
-export function runSchoolPython(root: string, args: string[], timeout: number) {
+export function runSchoolPython(root: string, args: string[], timeout: number, workspace?: SchoolWorkspace) {
   return execute(schoolPython(), args, {
-    cwd: root, env: runtimeEnvironment(root), timeout, maxBuffer: 4 * 1024 * 1024,
+    cwd: root, env: runtimeEnvironment(root, workspace), timeout, maxBuffer: 4 * 1024 * 1024,
   });
 }
 
-export function runSchoolScript(root: string, script: string, args: string[], timeout: number) {
-  return runSchoolPython(root, [schoolScript(script), ...args], timeout);
+export function runSchoolScript(root: string, script: string, args: string[], timeout: number, workspace?: SchoolWorkspace) {
+  return runSchoolPython(root, [schoolScript(script), ...args], timeout, workspace);
 }
 
 export async function schoolRuntimeStatus(root: string) {

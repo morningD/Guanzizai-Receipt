@@ -17,7 +17,8 @@ import os
 import tempfile
 from pathlib import Path
 
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Border, Font, Side
 
 from receipt_runtime import DATA_ROOT
 
@@ -52,14 +53,30 @@ def to_number(student_id: str):
 def generate(month: str, owner: str, out_dir: Path, members: list[dict]) -> Path:
     if not members:
         raise RuntimeError('名单为空——请先在弹窗中添加人员并保存')
-    if not TEMPLATE.exists():
-        raise RuntimeError(f'缺少模板 {TEMPLATE}')
-
     year, mon = (int(p) for p in month.split('-'))
     ws_title = f'{owner}实验室{mon}月津贴发放清单'
 
     # 模板加载 → 重写标题与数据行 → 原子写出到目标
-    wb = load_workbook(TEMPLATE)
+    if TEMPLATE.exists():
+        wb = load_workbook(TEMPLATE)
+    else:
+        # 新工作空间不复制其他用户的模板；生成不含个人信息的通用格式。
+        wb = Workbook()
+        sheet = wb.active
+        sheet.merge_cells('A1:I1')
+        sheet['A1'].font = Font(size=14, bold=True)
+        sheet['A1'].alignment = Alignment(horizontal='center', vertical='center')
+        for column, label in enumerate(('序号', '姓名', '硕/博', '学号', '导师', '课题指导老师', '工作内容', '津贴等级', '备注'), 1):
+            sheet.cell(row=2, column=column, value=label)
+        edge = Side(style='thin', color='999999')
+        for row in range(2, DATA_START_ROW + TEMPLATE_SEQ_ROWS):
+            if row >= DATA_START_ROW:
+                sheet.cell(row=row, column=1, value=row - DATA_START_ROW + 1)
+            for cell in sheet[row][:9]:
+                cell.border = Border(left=edge, right=edge, top=edge, bottom=edge)
+                cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+        for column, width in zip('ABCDEFGHI', (8, 14, 10, 20, 14, 18, 28, 14, 20)):
+            sheet.column_dimensions[column].width = width
     ws = wb.worksheets[0]
     ws.cell(row=1, column=1, value=ws_title)
 

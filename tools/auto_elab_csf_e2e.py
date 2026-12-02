@@ -33,7 +33,7 @@ from pathlib import Path
 
 from playwright.async_api import async_playwright
 
-from receipt_runtime import DATA_ROOT, launch_chromium, school_session, windows_school_credentials
+from receipt_runtime import DATA_ROOT, launch_chromium, school_session, windows_school_credentials, workspace_school_credentials
 
 ROOT = DATA_ROOT
 ELAB_DIR = ROOT / "elab_research"
@@ -49,7 +49,7 @@ def log(msg):
 
 
 def get_credentials():
-    configured = windows_school_credentials()
+    configured = workspace_school_credentials() or windows_school_credentials()
     if configured is not None:
         return configured
     def kc(a, s):

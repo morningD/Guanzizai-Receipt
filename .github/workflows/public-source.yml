@@ -2,11 +2,14 @@ name: Source checks
 on: [push, pull_request]
 permissions:
   contents: read
+concurrency:
+  group: source-checks-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event.repository.private && github.event_name == 'push' }}
 jobs:
   check:
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(github.event.repository.private && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -17,4 +20,5 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
-      - run: npm run build:portable-preview
+      - if: ${{ !github.event.repository.private }}
+        run: npm run build:portable-preview

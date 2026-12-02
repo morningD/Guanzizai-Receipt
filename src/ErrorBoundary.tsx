@@ -1,8 +1,9 @@
 import { Component, type ReactNode, type ErrorInfo } from "react";
 
 import { trace } from "./trace";
+import { workspaceStorageKey } from "./workspace-client";
 
-const STORAGE_KEY = "ecnu-receipt-desk:v1";
+const STORAGE_KEY = workspaceStorageKey(import.meta.env.MODE === "portable" ? "ecnu-receipt-desk:portable:v1" : "ecnu-receipt-desk:v1");
 
 type Props = { label: string; children: ReactNode };
 type State = { error: Error | null; stack: string };

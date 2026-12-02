@@ -19,7 +19,7 @@ except ImportError:
     print("请先安装 playwright: pip install playwright && playwright install chromium")
     sys.exit(1)
 
-from receipt_runtime import DATA_ROOT, launch_chromium, school_session, windows_school_credentials
+from receipt_runtime import DATA_ROOT, launch_chromium, school_session, windows_school_credentials, workspace_school_credentials
 
 ROOT = DATA_ROOT
 TREASURY_URL = 'https://treasury.ecnu.edu.cn/WFManager/home2.jsp'
@@ -44,7 +44,7 @@ def get_keychain_value(account: str, service: str) -> str:
 
 def get_credentials() -> tuple[str, str]:
     """从 Keychain 获取 ECNU SSO 凭证"""
-    configured = windows_school_credentials()
+    configured = workspace_school_credentials() or windows_school_credentials()
     if configured is not None:
         return configured
     username = get_keychain_value('ecnu_sso', 'ECNU SSO Login')

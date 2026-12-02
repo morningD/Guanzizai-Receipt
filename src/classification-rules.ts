@@ -171,6 +171,7 @@ export function classifiedReceiptMetadata(previous: ReceiptMeta | undefined, ass
     classifiedRequirementId: assignment.requirementId,
     classifiedWorkflowNodeId: assignment.requirementId,
     classificationReason: assignment.reason ?? previous?.classificationReason,
+    classificationSource: assignment.classificationSource ?? previous?.classificationSource,
     invoiceDate: validPaymentDate(assignment.documentDate) ?? previous?.invoiceDate,
     paymentDateBlocked,
     paymentDate: paymentDateBlocked ? undefined : validPaymentDate(assignment.paymentDate) ?? previous?.paymentDate,
