@@ -1,3 +1,6 @@
+import { csfReportFor, csfResearchNoteFor } from "./csf-material-pair";
+import { groupLinkedMaterials } from "./material-groups";
+import { unclassifiedMaterialPaths } from "./unclassified-materials";
 import { version as appVersion } from "../package.json";
 import {
   Archive,
@@ -33,7 +36,7 @@ import {
   TerminalSquare,
 } from "lucide-react";
 import { ErrorBoundary } from "./ErrorBoundary";
-import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { requirementKey, useReceiptStore } from "./store";
 import { appLog } from "./console-log";
 import { currentWorkspaceId, workspacePath, workspaceStorageKey } from "./workspace-client";
@@ -64,7 +67,7 @@ import { classifyEvidenceType, cloudPaymentMonths, dedupeExpenses, elabPreapprov
 import { EXPENSE_TAXONOMY, elabPreapprovalFor } from "./expense-taxonomy";
 import { expenseCollectionLabel, NODE_BINDINGS } from "./workflows";
 import { renderMarkdownToHtml } from "./mini-markdown";
-import { calculateDfMonth, currentQuarterKey, DF_DEFAULT_SPECIAL_DEDUCTION, DF_DEDUCTION_FIELDS, DF_INCOME_FIELDS, isFutureMonth, isQuarterConfirmationOpen, quarterKeyOf, quarterMonths } from "./df";
+import { calculateDfMonth, currentQuarterKey, dfEstimateValues, DF_DEFAULT_SPECIAL_DEDUCTION, DF_DEDUCTION_FIELDS, DF_INCOME_FIELDS, isFutureMonth, isQuarterConfirmationOpen, quarterKeyOf, quarterMonths } from "./df";
 import { laborMonthKey, newLaborMember, type LaborMember } from "./labor";
 import type { ClassificationAssignment, ElabBillRecord, ExpenseLine, LineDelivery, ReceiptMeta, ReceiptRecord, Requirement, RequirementGroup, ViewId } from "./types";
 
@@ -196,9 +199,9 @@ function loadOnlineJob(): OnlineJobState | null {
 
 /** 线上递交清单（递交前由 /api/online-submit-plan 生成，面板确认后原样递交）。 */
 interface SubmitPlan {
-  lineId: string; title: string;
+  lineId: string; title: string; kind: string;
   invoiceCount: number; attachmentCount: number; expensesTotal: number;
-  subsidyDays: number; subsidyPerDay: number; subsidy: number; expectedAmount: string;
+  subsidyDays: number; subsidyPerDay: number; subsidy: number; expectedAmount: string; tripPeriodKnown: boolean;
   summary: string; payRemark: string; campus: string; approver: string; projectId: string;
   attachmentDesc: string;
   group?: string; groupLabel?: string;
@@ -370,6 +373,7 @@ function DfDialog({ onClose, showNotice }: { onClose: () => void; showNotice: (m
   const [customEnd, setCustomEnd] = useState(now.getMonth() + 1);
   const [fetchJobId, setFetchJobId] = useState("");
   const [fetchSummary, setFetchSummary] = useState("");
+  const [fetchProgress, setFetchProgress] = useState<Record<string, string>>({});
   const [expandedMonth, setExpandedMonth] = useState("");
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [savingMonth, setSavingMonth] = useState(false);
@@ -394,10 +398,15 @@ function DfDialog({ onClose, showNotice }: { onClose: () => void; showNotice: (m
   const refreshing = Boolean(fetchJobId);
   useEffect(() => {
     if (!fetchJobId) return;
+    let polling = false;
     const timer = window.setInterval(() => void (async () => {
+      if (polling) return;
+      polling = true;
       try {
         const response = await fetch(`/api/df-refresh-status?jobId=${encodeURIComponent(fetchJobId)}`);
-        const status = await response.json() as { state?: string; error?: string; log?: string };
+        const status = await response.json() as { state?: string; error?: string; log?: string; progress?: Record<string, string> };
+        if (!response.ok) { window.clearInterval(timer); setFetchJobId(""); setError(status.error || "刷新任务已失效，请重新刷新"); return; }
+        if (status.progress) setFetchProgress((current) => ({ ...current, ...status.progress }));
         if (status.state === "running") return;
         window.clearInterval(timer);
         setFetchJobId("");
@@ -420,7 +429,7 @@ function DfDialog({ onClose, showNotice }: { onClose: () => void; showNotice: (m
         ].filter(Boolean);
         setFetchSummary(parts.length ? parts.join("；") : "所选月份均已是最新数据");
         await load();
-      } catch { /* 下一轮重试 */ }
+      } catch { /* 下一轮重试 */ } finally { polling = false; }
     })(), 2_000);
     return () => window.clearInterval(timer);
   }, [fetchJobId, load]);
@@ -434,7 +443,9 @@ function DfDialog({ onClose, showNotice }: { onClose: () => void; showNotice: (m
   const rows = monthsOfRange().map((key) => {
     const [year, month] = key.split("-").map(Number);
     const values = years[String(year)]?.[String(month)];
-    return { key, year, month, future: isFutureMonth(year, month, now), values, result: values && !isFutureMonth(year, month, now) ? calculateDfMonth(values, settings.monthlySpecialDeduction) : null };
+    const estimated = dfEstimateValues(years, year, month, now);
+    const calculationValues = values ?? estimated;
+    return { key, year, month, future: isFutureMonth(year, month, now), values, estimated: Boolean(estimated), result: calculationValues && !isFutureMonth(year, month, now) ? calculateDfMonth(calculationValues, settings.monthlySpecialDeduction) : null };
   });
   // 未来月工资单不存在，即便数据文件有残留也不计入合计
   const totalDf = rows.reduce((sum, row) => sum + (row.result?.dfAmount ?? 0), 0);
@@ -456,6 +467,7 @@ function DfDialog({ onClose, showNotice }: { onClose: () => void; showNotice: (m
         return !isFutureMonth(year, month, now);
       });
       if (!months.length) { setError("所选月份均未到发薪月，无需抓取"); return; }
+      setFetchProgress(Object.fromEntries(months.map((month) => [month, "queued"])));
       const response = await fetch("/api/df-refresh", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ months }) });
       const body = await response.json() as { jobId?: string; error?: string };
       if (!response.ok || !body.jobId) throw new Error(body.error || "无法启动工资抓取");
@@ -576,7 +588,7 @@ function DfDialog({ onClose, showNotice }: { onClose: () => void; showNotice: (m
         </>}
       </div>
       {loading && <p className="backend-status">读取工资数据中…</p>}
-      {refreshing && <p className="backend-status">正在登录财务系统增量抓取所选月份工资（每月约十余秒）…</p>}
+      {refreshing && <div className="backend-status" role="status"><span>正在刷新工资：</span>{Object.entries(fetchProgress).map(([month, status]) => <span key={month}> {month} {({ queued: "等待中", started: "查询中", fetched: "已获取", skipped: "已有数据", empty: "暂无数据", failed: "获取失败", future: "未到月份" } as Record<string, string>)[status] ?? "等待中"}；</span>)}</div>}
       {fetchSummary && !refreshing && <p className="backend-status">{fetchSummary}。</p>}
       {error && <p className="backend-error">{error}</p>}
       {!loading && <div className="df-table-wrap">
@@ -596,7 +608,7 @@ function DfDialog({ onClose, showNotice }: { onClose: () => void; showNotice: (m
               </div>
             </td></tr>
               : <tr key={row.key} onClick={() => beginEdit(row)} title="点击编辑工资明细">
-                <td>{row.month} 月</td>
+                <td>{row.month} 月{row.estimated && <small title="当月尚无工资数据，暂按上月估算"> · 预估</small>}</td>
                 {row.result ? <>
                   <td className="num">{formatDfAmount(row.result.monthlyIncome)}</td>
                   <td className="num">{formatDfAmount(row.result.monthlyTax)}</td>
@@ -609,7 +621,7 @@ function DfDialog({ onClose, showNotice }: { onClose: () => void; showNotice: (m
           </tbody>
           <tfoot><tr><td><span className="df-total-label">合计</span>{browseQuarter && (browseQuarter.open
             ? <label className="df-confirm-check" title={browseQuarter.confirmed ? "再次点击取消确认" : "确认本季度 DF 已交"}><input type="checkbox" checked={browseQuarter.confirmed} onChange={(event) => void confirmQuarter(browseQuarter.key, event.target.checked)} />确认已交</label>
-            : <span className="df-confirm-wait" title="季度最后一个月 7 号开启交费确认">{browseQuarter.lastMonth} 月 7 日开启确认</span>)}</td><td colSpan={4} /><td className="num df-amount"><strong>{totalDf}</strong> 元</td><td /></tr></tfoot>
+            : <span className="df-confirm-wait" title="季度最后一个月 1 号开启交费确认">{browseQuarter.lastMonth} 月 1 日开启确认</span>)}</td><td colSpan={4} /><td className="num df-amount"><strong>{totalDf}</strong> 元</td><td /></tr></tfoot>
         </table>
       </div>}
       <div className="df-deduction-row">
@@ -625,6 +637,26 @@ function DfDialog({ onClose, showNotice }: { onClose: () => void; showNotice: (m
 }
 
 const LABOR_DEGREE_OPTIONS = ["硕", "博", "其他"] as const;
+
+/** 系统反馈置于浏览器顶层，原生模态对话框打开时也保持可见。 */
+function GlobalNotice({ message }: { message: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const element = ref.current;
+    if (!element || typeof element.showPopover !== "function") return;
+    const bringToFront = () => {
+      if (element.matches(":popover-open")) element.hidePopover();
+      element.showPopover();
+    };
+    bringToFront();
+    const observer = new MutationObserver((mutations) => {
+      if (mutations.some((mutation) => mutation.target instanceof HTMLDialogElement && mutation.target.open)) bringToFront();
+    });
+    observer.observe(document.body, { attributes: true, attributeFilter: ["open"], subtree: true, childList: true });
+    return () => { observer.disconnect(); if (element.matches(":popover-open")) element.hidePopover(); };
+  }, [message]);
+  return <div ref={ref} className="toast" popover="manual" role="status"><CheckCircle2 size={17} />{message}</div>;
+}
 
 /** 实验室学生津贴发放弹窗：名单管理 + 月度发放表生成（xlsx 到 ~/Downloads）+ 确认已发。 */
 function LaborDialog({ onClose, showNotice }: { onClose: () => void; showNotice: (message: string) => void }) {
@@ -1136,7 +1168,7 @@ function UserProfileDialog({ profileId, profile, onClose, onSave, onNotice }: { 
 }
 
 /** 线上递交悬浮层：覆盖卡片全程显示开单进度（步骤进度条+实时日志），草稿就绪后转入确认环节（确认递交/上财务系统/撤回）。不提供暂停——修改需撤回重交。 */
-function OnlineJobOverlay({ job, onDecide, onDismiss, onArchive, onStop }: { job: OnlineJobState; onDecide: (action: "confirm" | "withdraw") => void; onDismiss: () => void; onArchive: () => void; onStop: () => void }) {
+function OnlineJobOverlay({ job, onDecide, onDismiss, onStop }: { job: OnlineJobState; onDecide: (action: "confirm" | "withdraw") => void; onDismiss: () => void; onStop: () => void }) {
   const [, setNow] = useState(0);
   const logRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -1171,7 +1203,7 @@ function OnlineJobOverlay({ job, onDecide, onDismiss, onArchive, onStop }: { job
       <h3><CheckCircle2 size={16} className="is-ok" /> 草稿已生成</h3>
       <dl className="online-overlay-facts">
         {job.billNo && <div><dt>草稿单号</dt><dd>{job.billNo}</dd></div>}
-        <div><dt>摘要</dt><dd>{job.title}</dd></div>
+        <div><dt>票据集</dt><dd>{job.title}</dd></div>
       </dl>
       <div className="online-job-actions">
         <button type="button" className="submit-button" onClick={() => onDecide("confirm")}><Send size={14} /> 确认递交</button>
@@ -1180,18 +1212,10 @@ function OnlineJobOverlay({ job, onDecide, onDismiss, onArchive, onStop }: { job
       </div>
       <p className="online-overlay-note">确认后自动在财务系统「提交申请」；需修改内容请撤回（删除草稿与发票）后重新递交，以保证口径一致。</p>
     </>}
-    {job.state === "submitted" && <>
-      <h3><CheckCircle2 size={16} className="is-ok" /> 已提交申请</h3>
-      <p className="online-overlay-step">{job.billNo ? `单号 ${job.billNo}` : ""}已进入财务审批，可在「递交跟踪」查看进度。</p>
-      <div className="online-job-actions">
-        <button type="button" className="submit-button" onClick={onArchive}><Archive size={14} /> 归档</button>
-        <button type="button" className="quiet-button online-job-link" onClick={onDismiss}>关闭</button>
-      </div>
-    </>}
     {job.state === "failed" && <>
       <h3><AlertTriangle size={16} className="is-bad" /> 递交失败</h3>
       <p className="online-overlay-step is-bad">{job.error || "未知错误"}</p>
-      <p className="online-overlay-note">失败现场已留证据包（data/autobx_logs/evidence/）；修复或清理后可重新发起线上递交。</p>
+      <p className="online-overlay-note">{job.billNo ? `财务系统可能保留单号 ${job.billNo} 的草稿或已提交记录，请先核对状态，避免重复递交。` : "请先核对财务系统现场及运行日志，再重新发起线上递交。"}</p>
       <div className="online-job-actions">
         <button type="button" className="submit-button" onClick={onDismiss}>退出</button>
       </div>
@@ -1290,9 +1314,9 @@ function ArchiveDialog({ line, expenses, ready, onClose, onArchive, onSplit, for
         <p className={`archive-ready ${ready ? "is-ok" : "is-warn"}`}>
           {ready
             ? "全部关联报销单已入账。"
-            : "这笔材料可手动归档，之后可在已归档列表还原。"}
+            : "财务入账尚未确认；如由他人经费报销，可手动归档，之后可在已归档列表还原。"}
         </p>
-        {groups.length > 1 && <>
+        {line.status === "active" && groups.length > 1 && <>
           <p className="archive-split-hint">按分类拆分归档：勾选要拆出的费用（例如走他人经费的云服务），其费用与关联材料文件将移入独立票据集；组头勾选框可整组勾选/取消。</p>
           <div className="submit-checklist">
             {groups.map((group) => <div key={group.group} className="submit-group-section">
@@ -1343,7 +1367,7 @@ function ArchiveDialog({ line, expenses, ready, onClose, onArchive, onSplit, for
 
 type ElabHcPlanView = {
   lineId: string; title: string; jfly: string; jflyProject: string;
-  bills: Array<{ name: string; dj: string; sl: string; fph: string; invoiceFile?: string; fphSource?: string; bz?: string }>;
+  bills: Array<{ name: string; dj: string; sl: string; fph: string; invoiceFile?: string; fphSource?: string; bz?: string; paymentBasis?: string; expenseId?: string }>;
   attachments: string[]; expenseIds: string[]; total: number; warnings: string[];
 };
 
@@ -1453,8 +1477,8 @@ function ElabBillsSection({ line, expenses, onSave, refreshLine, onSaveProject, 
     try {
       const endpoint = system === "wxzc" ? "/api/elab-csf-submit" : "/api/elab-hc-submit";
       const payload = system === "wxzc"
-        ? { lineId: line.id, autoSubmit, plan: { bills: planDraft?.bills } }
-        : { lineId: line.id, autoSubmit, plan: { bills: planDraft?.bills } };
+        ? { lineId: line.id, autoSubmit, expenseIds: planDraft?.expenseIds, plan: { bills: planDraft?.bills } }
+        : { lineId: line.id, autoSubmit, expenseIds: planDraft?.expenseIds, plan: { bills: planDraft?.bills } };
       const resp = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
       const data = await resp.json() as { jobId?: string; error?: string };
       if (!resp.ok || !data.jobId) throw new Error(data.error ?? "启动失败");
@@ -1477,10 +1501,14 @@ function ElabBillsSection({ line, expenses, onSave, refreshLine, onSaveProject, 
           setJobId("");
           return;
         }
-        const data = await resp.json() as { state: string; step?: string; error?: string; billNo?: string; log: string[] };
+        const data = await resp.json() as { state: string; step?: string; error?: string; billNo?: string; elabBills?: ElabBillRecord[]; log: string[] };
         if (!alive) return;
         setJob(data);
         if (data.state === "running") { setTimeout(tick, 2000); return; }
+        if (data.state === "submitted") {
+          if (data.elabBills) onSave(line.id, data.elabBills);
+          refreshLine?.();
+        }
         if (data.state === "draft_saved" && data.billNo && !(line.elabBills ?? []).some((item) => item.billNo === data.billNo) && plan) {
           onSave(line.id, [...(line.elabBills ?? []), {
             id: `elab-${Date.now()}`, system: jobId.startsWith("elabcsf-") ? "wxzc" : "zcgl", billNo: data.billNo, status: "draft",
@@ -1503,6 +1531,7 @@ function ElabBillsSection({ line, expenses, onSave, refreshLine, onSaveProject, 
       if (!resp.ok) throw new Error(data.error ?? "同步失败");
       // 无条件应用（含空数组）：服务端移除了已删除的单时必须清掉本地残留
       onSave(line.id, (data.elabBills ?? []).map((bill) => ({ ...bill, status: bill.status as ElabBillRecord["status"] })));
+      refreshLine?.();
     } catch { /* 同步失败静默，按钮可重试 */ }
     finally { setSyncing(false); }
   };
@@ -1619,7 +1648,7 @@ function ElabBillsSection({ line, expenses, onSave, refreshLine, onSaveProject, 
             {system !== "wxzc" && <p className="elab-hc-plan-meta">经费来源：{planDraft.jfly}（{planDraft.jflyProject.slice(0, 20)}）· 附件 {planDraft.attachments.length} 份</p>}
             {system === "wxzc" && <p className="elab-hc-plan-meta">附件 {planDraft.attachments.length} 份（invoice/receipt 类）· 无经费来源字段（CSF 单不填）</p>}
             <table className="elab-hc-plan-table">
-              <thead><tr>{system === "wxzc" ? <><th>明细（软件服务费）</th><th>总价</th><th>备注</th></> : <><th>明细（分类目录*商品名）</th><th>单价</th><th>发票号</th></>}</tr></thead>
+              <thead><tr>{system === "wxzc" ? <><th>明细（软件服务费）</th><th>总价</th><th>备注</th></> : <><th>明细（分类目录*商品名）</th><th>单价</th><th>数量</th><th>发票号</th></>}</tr></thead>
               <tbody>{planDraft.bills.map((bill, index) => <tr key={bill.invoiceFile || `${bill.name}-${index}`}>
                 <td><input value={bill.name} onChange={(event) => setPlanDraft((current) => {
                   if (!current) return current;
@@ -1631,6 +1660,11 @@ function ElabBillsSection({ line, expenses, onSave, refreshLine, onSaveProject, 
                   const bills = current.bills.map((item, k) => (k === index ? { ...item, dj: event.target.value } : item));
                   return { ...current, bills };
                 })} /></td>
+                {system !== "wxzc" && <td><input className="elab-hc-num" value={bill.sl} inputMode="numeric" aria-label="数量" onChange={(event) => setPlanDraft((current) => {
+                  if (!current) return current;
+                  const bills = current.bills.map((item, k) => (k === index ? { ...item, sl: event.target.value } : item));
+                  return { ...current, bills };
+                })} /></td>}
                 {system === "wxzc" ? <td><input value={bill.bz ?? ""} onChange={(event) => setPlanDraft((current) => {
                   if (!current) return current;
                   const bills = current.bills.map((item, k) => (k === index ? { ...item, bz: event.target.value } : item));
@@ -1665,40 +1699,6 @@ function materialHeadingRank(file: ReceiptRecord) {
   return type === "transport-ticket" ? 1 : 0;
 }
 
-function groupLinkedMaterials<T extends { file: ReceiptRecord }>(
-  entries: T[],
-  links: ReturnType<typeof uniqueMaterialExpenseLinks>,
-  sharedSchedules: ReadonlyMap<string, ReadonlySet<string>>,
-): T[][] {
-  const headings = new Map<string, { entry: T; rank: number }>();
-  for (const entry of entries) {
-    const link = links.get(entry.file.path);
-    if (!link?.primary) continue;
-    const rank = materialHeadingRank(entry.file);
-    if (rank > (headings.get(link.expenseId)?.rank ?? 0)) headings.set(link.expenseId, { entry, rank });
-  }
-  const expenseGroups = new Map<string, T[]>();
-  const groups: T[][] = [];
-  for (const entry of entries) {
-    const shared = sharedSchedules.get(entry.file.path);
-    const expenseId = links.get(entry.file.path)?.expenseId
-      ?? (shared && [...headings.keys()].find((id) => shared.has(id)));
-    const heading = expenseId && headings.get(expenseId);
-    if (!expenseId || !heading) {
-      groups.push([entry]);
-      continue;
-    }
-    let group = expenseGroups.get(expenseId);
-    if (!group) {
-      group = [heading.entry];
-      expenseGroups.set(expenseId, group);
-      groups.push(group);
-    }
-    if (entry !== heading.entry) group.push(entry);
-  }
-  return groups;
-}
-
 function MatchedMaterialGroup({ tone, renderHeading, children }: {
   tone: number;
   renderHeading: (heading?: (label: string) => React.ReactNode) => React.ReactNode;
@@ -1721,6 +1721,71 @@ function MatchedMaterialGroup({ tone, renderHeading, children }: {
 }
 
 type PendingMaterialUpload = { id: number; lineId: string; requirementId?: string; paths: string[] };
+
+function ResearchNoteRow({ line, profileId, records, onRefresh, onRemoveMaterial, signatureAvailable, budgets, billRecords, renderBill, baseTone }: { line: ExpenseLine; profileId: string; records: ReceiptRecord[]; onRefresh: () => void; onRemoveMaterial: (path: string) => void; signatureAvailable: boolean; budgets: Array<{ projectId: string; projectName: string }>; billRecords: ReceiptRecord[]; renderBill: (billNo: string, heading?: (label: string) => React.ReactNode) => React.ReactNode; baseTone: number }) {
+  const bills = (line.elabBills ?? []).filter((bill) => bill.system === "wxzc" && bill.status !== "rejected");
+  const [selectedBill, setSelectedBill] = useState("");
+  const [projectChoice, setProjectChoice] = useState("");
+  const [facts, setFacts] = useState("");
+  const [purposes, setPurposes] = useState<string[]>([]);
+  const [useSignature, setUseSignature] = useState(false);
+  const [billPreview, setBillPreview] = useState("");
+  const [billLines, setBillLines] = useState<Array<{ remark: string; amountCny: number }>>([]);
+  const [selectedLineIndexes, setSelectedLineIndexes] = useState<number[]>([]);
+  useEffect(() => {
+    if (!selectedBill) return;
+    setBillPreview(""); setBillLines([]); setSelectedLineIndexes([]);
+    let cancelled = false;
+    const query = new URLSearchParams({ lineId: line.id, billNo: selectedBill });
+    fetch(`/api/research-note-plan?${query}`).then(async (response) => {
+      const data = await response.json() as { error?: string; bill?: { totalCny: number; lines: Array<{ remark: string; amountCny: number }> } };
+      if (!response.ok || !data.bill) throw new Error(data.error ?? "无法读取报账单");
+      if (!cancelled) {
+        setBillLines(data.bill.lines);
+        setSelectedLineIndexes(data.bill.lines.flatMap((item, index) => /\b(?:USD|SGD|EUR|GBP|JPY|HKD|AED|THB)\s*\d/i.test(item.remark) ? [index] : []));
+        setBillPreview(data.bill.lines.map((item) => `${item.remark} · CNY ${item.amountCny.toFixed(2)}`).join("\n") + `\n报账单合计 CNY ${data.bill.totalCny.toFixed(2)}`);
+      }
+    }).catch((error) => { if (!cancelled) setError(error instanceof Error ? error.message : "无法读取报账单"); });
+    return () => { cancelled = true; };
+  }, [selectedBill, line.id]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const generate = async () => {
+    setBusy(true); setError("");
+    try {
+      const response = await fetch("/api/research-note-generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ lineId: line.id, billNo: selectedBill, profileId, lineIndexes: selectedLineIndexes, projectMode: projectChoice === "__other__" ? "other" : "own", projectId: projectChoice === "__other__" ? undefined : projectChoice, facts: [...purposes, facts.trim()].filter(Boolean).join("；"), useSignature }) });
+      const body = await response.json() as { error?: string };
+      if (!response.ok) throw new Error(body.error ?? "生成失败");
+      setSelectedBill(""); onRefresh();
+    } catch (err) { setError(err instanceof Error ? err.message : "生成失败"); }
+    finally { setBusy(false); }
+  };
+  if (!bills.length) return null;
+  return <>
+    {bills.map((bill, index) => {
+      const file = csfResearchNoteFor(records.filter((item) => item.path.startsWith(`${line.folder}/`)), bill.billNo);
+      const report = csfReportFor(billRecords, bill.billNo);
+      const note = <div className="requirement-row" key={`research-${bill.billNo}`}>
+        <span className={`check-control ${file ? "is-complete" : ""}`} title={file ? "已提供文件" : "待生成"} aria-label={file ? "已提供文件" : "待生成"}>{file && <Check size={14} />}</span>
+        <div className="requirement-copy"><strong>国外AI情况说明 <button type="button" className="template-link" onClick={() => { setError(""); setProjectChoice(budgets.some((project) => project.projectId === line.projectId) ? line.projectId! : ""); setUseSignature(false); setSelectedBill(bill.billNo); }}><FilePenLine size={12} /> [AI 编写]</button>{file && <button type="button" className="icon-button file-remove" title={`移除 ${file.name}（磁盘文件保留，归档时清理）`} onClick={() => onRemoveMaterial(file.path)}><X size={12} /></button>}</strong><span>配套 {bill.billNo} · {file ? file.researchNoteSigned ? "已插入签名 · 草稿待核对" : "草稿待核对及签字" : "待生成或上传"}</span></div>
+        {file && <FilePreviewTrigger file={file} />}
+      </div>;
+      if (report && file) return <MatchedMaterialGroup key={bill.billNo} tone={baseTone + index} renderHeading={(heading) => renderBill(bill.billNo, heading)}>{note}</MatchedMaterialGroup>;
+      return <Fragment key={bill.billNo}>{renderBill(bill.billNo)}{note}</Fragment>;
+    })}
+    {selectedBill && <div className="dialog-backdrop" role="presentation" onMouseDown={() => setSelectedBill("")}><section className="traffic-note-dialog" role="dialog" aria-modal="true" aria-label="科研工作相关性及必要性情况说明" onMouseDown={(event) => event.stopPropagation()}>
+      <header><div><span>AI WRITE</span><h2>科研工作相关性及必要性情况说明</h2></div><button type="button" className="icon-button" title="关闭" onClick={() => setSelectedBill("")}><X size={19} /></button></header>
+      <label>原报账单明细（备注可能与支付记录不同）<textarea readOnly value={billPreview || `${selectedBill} · 正在读取原单…`} /></label>
+      <fieldset><legend>需要说明的国外 AI 服务</legend><p className="elab-form-hint">根据外币信息预选，请核对；人民币支付的国外服务可手动选择。</p><div className="research-project-options">{billLines.map((item, index) => <label key={index}><input type="checkbox" checked={selectedLineIndexes.includes(index)} onChange={(event) => setSelectedLineIndexes((current) => event.target.checked ? [...current, index] : current.filter((entry) => entry !== index))} />{item.remark} · CNY {item.amountCny.toFixed(2)}</label>)}</div></fieldset>
+      <fieldset><legend>科研项目（限选一个）</legend><div className="research-project-options">{budgets.map((project) => <label key={project.projectId}><input type="checkbox" checked={projectChoice === project.projectId} onChange={(event) => { setProjectChoice(event.target.checked ? project.projectId : ""); }} />{project.projectName}</label>)}<label><input type="checkbox" checked={projectChoice === "__other__"} onChange={(event) => { setProjectChoice(event.target.checked ? "__other__" : ""); setUseSignature(false); }} />非本人项目</label></div></fieldset>
+      <fieldset><legend>实际科研用途（可多选）</legend><div className="reason-options">{["研究背景与文献调研", "科研资料整理与分析", "研究方案与代码辅助", "专利整理撰写", "科研成果转化材料整理"].map((item) => <label key={item}><input type="checkbox" checked={purposes.includes(item)} onChange={(event) => setPurposes((current) => event.target.checked ? [...current, item] : current.filter((entry) => entry !== item))} />{item}</label>)}</div></fieldset>
+      <label>补充事实<textarea value={facts} onChange={(event) => setFacts(event.target.value)} placeholder="请根据真实科研工作补充使用场景和必要性" /></label>
+      <label className="signature-option"><input type="checkbox" disabled={!signatureAvailable || projectChoice === "__other__"} checked={useSignature} onChange={(event) => setUseSignature(event.target.checked)} />本人是项目负责人，使用已保存的电子签名{!signatureAvailable && "（尚未设置）"}</label>
+      {error && <p className="elab-form-error">{error}</p>}
+      <footer><button type="button" className="quiet-button" onClick={() => setSelectedBill("")}>取消</button><button type="button" className="create-button" disabled={busy || !billPreview || !projectChoice || !selectedLineIndexes.length || Boolean(error)} onClick={() => void generate()}>{busy ? "正在生成…" : "AI 生成 Word 草稿"}</button></footer>
+    </section></div>}
+  </>;
+}
 
 function LineCard({
   line,
@@ -1752,6 +1817,8 @@ function LineCard({
   onDismissOnlineJob,
   onStopOnlineJob,
   showNotice,
+  researchProfileId,
+  researchSignatureAvailable,
 }: {
   line: ExpenseLine;
   records: ReceiptRecord[];
@@ -1782,6 +1849,8 @@ function LineCard({
   onDismissOnlineJob: (lineId: string) => void;
   onStopOnlineJob: () => void;
   showNotice: (message: string) => void;
+  researchProfileId?: string;
+  researchSignatureAvailable?: boolean;
 }) {
   const bulkInput = useRef<HTMLInputElement>(null);
   const [isDropTarget, setIsDropTarget] = useState(false);
@@ -1925,7 +1994,7 @@ function LineCard({
       {bill.voucherNo ? ` · 凭证 ${bill.voucherNo}` : ""}
     </span>)}
   </span>;
-  const renderSingleRow = (requirement: Requirement, attachment: boolean, files: ReceiptRecord[], index: number, heading?: (label: string) => React.ReactNode) => {
+  const renderSingleRow = (requirement: Requirement, attachment: boolean, files: ReceiptRecord[], index: number, heading?: (label: string) => React.ReactNode, preBillNo?: string) => {
     const key = requirementKey(line.id, requirement.id);
     const resolvedNode = workflow.nodes[requirement.id];
     const file = files[index];
@@ -1933,7 +2002,7 @@ function LineCard({
     // elab 前置单（资产入账单/软件服务费报账单）：完成 = 对应系统存在已审核单；[AI 填报] 打开前置弹窗
     const isPreapproval = requirement.templateId === "preapproval";
     const preSystem = requirement.id === "low-value-gear-elab" ? "zcgl" : "wxzc";
-    const preBills = isPreapproval ? (line.elabBills ?? []).filter((bill) => bill.system === preSystem) : [];
+    const preBills = isPreapproval ? (line.elabBills ?? []).filter((bill) => bill.system === preSystem && (!preBillNo || bill.billNo === preBillNo)) : [];
     const preLatest = preBills.length ? preBills[preBills.length - 1] : null;
     const preApproved = preBills.some((bill) => bill.status === "approved");
     const preStatusText = !preLatest ? requirement.hint : preLatest.status === "approved" ? `${preLatest.billNo} · 已审核通过` : preLatest.status === "draft" ? `${preLatest.billNo} · 草稿（待提交）` : preLatest.status === "rejected" ? `${preLatest.billNo} · 已退回` : `${preLatest.billNo} · 已提交待审`;
@@ -2077,7 +2146,7 @@ function LineCard({
                 files.forEach((file, index) => entries.push({ requirement, files, index, file }));
               }
               let tone = 0;
-              const materialGroups = attachment ? entries.map((entry) => [entry]) : groupLinkedMaterials(entries, materialExpenseLinks, sharedSchedules);
+              const materialGroups = attachment ? entries.map((entry) => [entry]) : groupLinkedMaterials(entries, formalModel, line.id, sharedSchedules, (entry) => materialHeadingRank(entry.file));
               for (const [head, ...rest] of materialGroups) {
                 if (!rest.length && (attachment || !isExpenseMaterial(head.file))) {
                   rows.push(renderSingleRow(head.requirement, attachment, head.files, head.index));
@@ -2097,7 +2166,13 @@ function LineCard({
                 const system = requirement.id === "low-value-gear-elab" ? "zcgl" : "wxzc";
                 const done = (line.elabBills ?? []).some((bill) => bill.system === system && bill.status === "approved");
                 const preFiles = (() => { const node = workflow.nodes[requirement.id]; return node?.files?.length ? node.files : findRequirementFiles(lineRecords, requirement); })();
-                (done ? preTail : preTop).push(renderSingleRow(requirement, attachment, preFiles, 0));
+                const csfBills = (line.elabBills ?? []).filter((bill) => bill.system === "wxzc" && bill.status !== "rejected");
+                if (requirement.id === "cloud-services-csf" && researchProfileId && csfBills.length) {
+                  (done ? preTail : preTop).push(<ResearchNoteRow key="research-notes" line={line} profileId={researchProfileId} records={lineRecords} onRefresh={onRefreshRecords} onRemoveMaterial={onRemoveMaterial} signatureAvailable={Boolean(researchSignatureAvailable)} budgets={budgets} billRecords={preFiles} baseTone={tone} renderBill={(billNo, heading) => {
+                    const report = csfReportFor(preFiles, billNo);
+                    return renderSingleRow(requirement, attachment, report ? [report] : [], 0, heading, billNo);
+                  }} />);
+                } else (done ? preTail : preTop).push(renderSingleRow(requirement, attachment, preFiles, 0));
               }
               return [...preTop, ...rows, ...preTail];
             })()}</div></div>
@@ -2124,7 +2199,7 @@ function LineCard({
       }}
     >
       {ringTip && <i className="ring-amount" style={{ left: ringTip.x, top: ringTip.y }} role="presentation">{ringTip.text}</i>}
-      {onlineJob && <OnlineJobOverlay job={onlineJob} onDecide={onOnlineDecide} onDismiss={() => onDismissOnlineJob(line.id)} onArchive={() => { onDismissOnlineJob(line.id); onArchive(line); }} onStop={onStopOnlineJob} />}
+      {onlineJob && onlineJob.state !== "submitted" && <OnlineJobOverlay job={onlineJob} onDecide={onOnlineDecide} onDismiss={() => onDismissOnlineJob(line.id)} onStop={onStopOnlineJob} />}
       <header className="line-header">
         <div>
           <div className="line-meta"><span>{line.createdAt}</span><i /> {line.status === "active"
@@ -2192,7 +2267,7 @@ function LineCard({
                 : `${financeTracked && progress.posted ? "等待全部已登记单据入账" : line.treasuryStatus || financeTracked ? progress.label : "待匹配财务报销单"}。点击「刷新递交状态」可同步。`}
             </span>
           </div>
-          <button className="archive-button" disabled={!billsPosted} title={billsPosted ? "归档" : financeTracked ? "等待全部已登记单据入账" : "待匹配财务报销单"} onClick={() => onArchive(line)}><Archive size={16} /> 归档</button>
+          <button className={`archive-button ${billsPosted ? "" : "is-manual"}`} title={billsPosted ? "归档" : "手动归档材料"} onClick={() => onArchive(line)}><Archive size={16} /> 归档</button>
         </div>
         <div className="archived-row submitted-status-row">
           <button type="button" className={`archived-panel submitted-materials-panel ${submittedExpanded ? "is-expanded" : ""}`} onClick={() => setSubmittedExpanded((expanded) => !expanded)}><span className="line-row-icon" aria-hidden="true">📁</span><span className="archived-panel-copy"><strong>已递交材料 · {lineRecords.length} 份{lineTotalCny > 0 ? ` · 发票合计 CNY ${lineTotalCny.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : ""}</strong><span>{submittedExpanded ? "再点收起。" : "展开查看递交材料。"}</span></span></button>
@@ -2214,7 +2289,7 @@ function LineCard({
         <div className="archived-file-list">
           {(() => {
             let tone = 0;
-            return groupLinkedMaterials(lineRecords.map((file) => ({ file })), materialExpenseLinks, sharedSchedules).map(([{ file }, ...rest]) => rest.length || isExpenseMaterial(file)
+            return groupLinkedMaterials(lineRecords.map((file) => ({ file })), formalModel, line.id, sharedSchedules, (entry) => materialHeadingRank(entry.file)).map(([{ file }, ...rest]) => rest.length || isExpenseMaterial(file)
               ? <MatchedMaterialGroup key={file.path} tone={tone++} renderHeading={(heading) => renderArchivedFile(file, heading)}>
                   {rest.length ? rest.map((entry) => renderArchivedFile(entry.file)) : null}
                 </MatchedMaterialGroup>
@@ -2500,7 +2575,7 @@ function PrintSettingsDialog({ summary, loading, onClose, onSelect, onRefresh }:
   </div>;
 }
 
-function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrintConfirm, printerSummary, formalModel, applicantName, employeeId, userSettings, onClose, onPrint, onManualSubmit, onSaveDelivery, onSaveProject, onSplitLine, onOnlineSubmitted }: {
+function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrintConfirm, printerSummary, formalModel, applicantName, employeeId, homeCity, userSettings, onClose, onPrint, onManualSubmit, onSaveDelivery, onSaveProject, onSplitLine, onOnlineSubmitted }: {
   line: ExpenseLine;
   records: ReceiptRecord[];
   printLog: Record<string, string>;
@@ -2512,6 +2587,7 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
   applicantName: string;
   /** 报销人工号（同上），开单乘坐人段使用。 */
   employeeId: string;
+  homeCity: string;
   userSettings: UserSettings | null;
   onClose: () => void;
   onPrint: (paths: string[]) => Promise<PrintOutcome>;
@@ -2526,7 +2602,8 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
   const printedAt = useCallback((record: ReceiptRecord) => printLog[record.contentHash || record.path], [printLog]);
   // 清单勾选语义：可打印格式的材料都可勾选——已打印的也能重新勾选（打印后把发票交财务走其他经费，
   // 需按勾选材料拆分单独递交）；打印动作只针对「未打印」的选中项，勾着已打印文件不会重复打印。
-  const checkableRecords = useMemo(() => lineRecords.filter((record) => PRINTABLE_EXTS.has(record.ext)), [lineRecords]);
+  const selectable = (record: ReceiptRecord) => PRINTABLE_EXTS.has(record.ext) || (record.ext === "docx" && record.classifiedWorkflowNodeId === "research-necessity-note");
+  const checkableRecords = useMemo(() => lineRecords.filter(selectable), [lineRecords]);
   const recordByPath = useMemo(() => new Map(lineRecords.map((record) => [record.path, record])), [lineRecords]);
   const [selected, setSelected] = useState<Set<string>>(() => new Set(checkableRecords.map((record) => record.path)));
   const printTargets = useMemo(() => [...selected].filter((path) => {
@@ -2582,7 +2659,7 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
     const labelOfNode = (nodeId?: string) => collections.find((collection) => collection.nodeIds.includes(nodeId ?? ""))?.label;
     const groupOfRecord = (path: string, classifiedNodeId?: string): string => {
       // ① 材料归类节点 → 所属票据集组（行程单/费用清单等辅助材料无需费用关联即可分组）
-      const byNode = labelOfNode(classifiedNodeId);
+      const byNode = labelOfNode(classifiedNodeId === "research-necessity-note" ? "cloud-services-csf" : classifiedNodeId);
       if (byNode) return byNode;
       // ② 回退：费用关联链（evidence → link → expense → 票据集组）
       const evidence = evidenceByPath.get(path);
@@ -2705,7 +2782,7 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
     }).catch(() => { setTreasury("unavailable"); setTreasuryReason("无法连接本地服务"); });
     // 递交清单：打开面板即生成预览，确认递交时原样回传；选中流程组后按组重新生成。
     // campus/approver 随请求传给后端：票据集未存过投递设置时预览用面板当前值（全局记忆预填），保证预览=实际递交。
-    void fetch(`/api/online-submit-plan?lineId=${encodeURIComponent(line.id)}&name=${encodeURIComponent(applicantName)}&employeeId=${encodeURIComponent(employeeId)}${selectedGroup ? `&group=${encodeURIComponent(selectedGroup)}` : ""}&campus=${encodeURIComponent(delivery.campus)}&approver=${encodeURIComponent(delivery.approver)}`).then(async (response) => {
+    void fetch(`/api/online-submit-plan?lineId=${encodeURIComponent(line.id)}&name=${encodeURIComponent(applicantName)}&employeeId=${encodeURIComponent(employeeId)}&homeCity=${encodeURIComponent(homeCity)}${selectedGroup ? `&group=${encodeURIComponent(selectedGroup)}` : ""}&campus=${encodeURIComponent(delivery.campus)}&approver=${encodeURIComponent(delivery.approver)}`).then(async (response) => {
       const body = await response.json() as { plan?: SubmitPlan; error?: string };
       if (!response.ok || !body.plan) throw new Error(body.error || "无法生成递交清单");
       setPlan(body.plan);
@@ -2722,7 +2799,7 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
       }).catch(() => undefined);
     }, 4000);
     return () => clearInterval(checkTimer);
-  }, [onlineOpen, line.id, applicantName, employeeId, selectedGroup, delivery.campus, delivery.approver]);
+  }, [onlineOpen, line.id, applicantName, employeeId, homeCity, selectedGroup, delivery.campus, delivery.approver]);
   const startOnlineSubmit = async () => {
     setSubmittingOnline(true);
     setOnlineError("");
@@ -2730,7 +2807,7 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
       // 拆分递交（2026-09-19 定案）：对原集按组口径发起线上递交（group 过滤发票/金额）；
       // job 提交成功后由 App 轮询触发拆分——该组费用+材料拆成独立票据集进「已递交」，原集留「进行中」。
       const response = await fetch("/api/online-submit", { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ lineId: line.id, plan: { summary, attachmentDesc, campus: delivery.campus, approver: delivery.approver, projectId, totalExpected: plan?.expectedAmount ?? "", travelerName: applicantName, travelerSno: employeeId, autoSubmit: autoSubmit ? "true" : "false", group: selectedGroup } }) });
+        body: JSON.stringify({ lineId: line.id, plan: { summary, attachmentDesc, campus: delivery.campus, approver: delivery.approver, projectId, totalExpected: plan?.expectedAmount ?? "", travelerName: applicantName, travelerSno: employeeId, homeCity, autoSubmit: autoSubmit ? "true" : "false", group: selectedGroup } }) });
       const body = await response.json() as { jobId?: string; error?: string };
       if (!response.ok || !body.jobId) throw new Error(body.error || "无法启动线上递交");
       onOnlineSubmitted(line.id, body.jobId);
@@ -2813,12 +2890,12 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
           <input type="checkbox" checked={allSelected} disabled={!checkableRecords.length} onChange={() => setSelected(allSelected ? new Set() : new Set(checkableRecords.map((record) => record.path)))} />
           材料清单
         </label>
-        <span>{checkableRecords.length ? `待打印 ${printTargets.length}/${checkableRecords.filter((record) => !printedAt(record)).length} · 已打印 ${lineRecords.length - checkableRecords.filter((record) => !printedAt(record)).length} 份` : `全部 ${lineRecords.length} 份均不可直接打印`}</span>
+        <span>{checkableRecords.length ? `待打印 ${printTargets.length}/${checkableRecords.filter((record) => PRINTABLE_EXTS.has(record.ext) && !printedAt(record)).length} · 已打印 ${lineRecords.filter((record) => PRINTABLE_EXTS.has(record.ext) && printedAt(record)).length} 份` : `全部 ${lineRecords.length} 份均不可直接打印`}</span>
       </div>
       {recordGroups && <p className="submit-batch-note">{submitSplitExpenseIds ? `拆分递交：仅勾选的费用将拆成独立票据集单独递交，未勾选的费用与材料留在本票据集继续进行中。` : "按财务流程分批：每组材料独立成批递交（每组一张报销单），注意与线上递交的分组一致。"}</p>}
       <div className="submit-checklist">
         {recordGroups ? recordGroups.map((section) => {
-          const groupCheckable = section.records.filter((record) => PRINTABLE_EXTS.has(record.ext));
+          const groupCheckable = section.records.filter(selectable);
           const groupAllChecked = groupCheckable.length > 0 && groupCheckable.every((record) => selected.has(record.path));
           const toggleGroup = () => setSelected((current) => {
             const next = new Set(current);
@@ -2843,7 +2920,7 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
             const printable = PRINTABLE_EXTS.has(record.ext);
             const checked = selected.has(record.path);
             return <label key={record.path} className={`submit-file-row ${printed ? "is-printed" : ""} ${!printed && !printable ? "is-unsupported" : ""}`}>
-              <input type="checkbox" checked={checked} disabled={!printable} onChange={(event) => setSelected((current) => { const next = new Set(current); if (event.target.checked) next.add(record.path); else next.delete(record.path); return next; })} />
+              <input type="checkbox" checked={checked} disabled={!selectable(record)} onChange={(event) => setSelected((current) => { const next = new Set(current); if (event.target.checked) next.add(record.path); else next.delete(record.path); return next; })} />
               <FileText size={15} />
               <span className="submit-file-name">{record.name}</span>
               <span className="submit-file-state">{printed ? `已打印 ${printed}` : printable ? record.ext.toUpperCase() : "需转 PDF 后打印"}</span>
@@ -2855,7 +2932,7 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
           const printable = PRINTABLE_EXTS.has(record.ext);
           const checked = selected.has(record.path);
           return <label key={record.path} className={`submit-file-row ${printed ? "is-printed" : ""} ${!printed && !printable ? "is-unsupported" : ""}`}>
-            <input type="checkbox" checked={checked} disabled={!printable} onChange={(event) => setSelected((current) => { const next = new Set(current); if (event.target.checked) next.add(record.path); else next.delete(record.path); return next; })} />
+            <input type="checkbox" checked={checked} disabled={!selectable(record)} onChange={(event) => setSelected((current) => { const next = new Set(current); if (event.target.checked) next.add(record.path); else next.delete(record.path); return next; })} />
             <FileText size={15} />
             <span className="submit-file-name">{record.name}</span>
             <span className="submit-file-state">{printed ? `已打印 ${printed}` : printable ? record.ext.toUpperCase() : "需转 PDF 后打印"}</span>
@@ -2894,7 +2971,7 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
             {plan ? <>
               <div className="submit-online-delivery">
                 <div className="submit-online-summary-row">
-                  <label>摘要<input value={summary} onChange={(e) => setSummary(e.target.value)} placeholder="例如：张老师贵阳差旅" /></label>
+                  <label>{/差旅|会议/.test(plan.kind) ? "摘要" : "参考摘要"}<input value={summary} onChange={(e) => setSummary(e.target.value)} placeholder="请填写便于识别的摘要" /></label>
                   <span className={`submit-online-check is-${draftCheck.state}`} title={draftCheck.error ?? ""}>
                     {draftCheck.state === "running" && <><span className="submit-online-check-spin">⟳</span> 查重中…</>}
                     {draftCheck.state === "clean" && "✓ 无重复"}
@@ -2904,6 +2981,7 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
                 </div>
                 <label>附件补充说明<textarea rows={3} value={attachmentDesc} onChange={(e) => setAttachmentDesc(e.target.value)} placeholder="随发票池附件一并上传至报销单" /></label>
               </div>
+              {!/差旅|会议/.test(plan.kind) && <p className="submit-online-note">日常报销的实际摘要由财务系统生成，开单后以财务系统显示为准。</p>}
               {draftCheck.state === "matched" && <p className="submit-online-warning">
                 ⚠ 财务系统已存在相同摘要「{summary}」的草稿（单号 {draftCheck.match?.billNo}
                 {draftCheck.match?.amountMatch === true ? "，金额与本次预期一致" : draftCheck.match?.amountMatch === false ? `，金额 ${draftCheck.match.text.match(/[\d,]+\.\d{2}/)?.[0] ?? "?"} 与本次预期不同` : ""}）——疑似重复提交。坚持递交将自动撤销该旧单（含其发票）后重新开单；若要保留旧单，请改摘要或先上财务系统处理。
@@ -2913,9 +2991,9 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
               <p className="submit-online-note">
                 发票 {plan.invoiceCount} 份 · 附件 {plan.attachmentCount} 份 · 发票合计 {plan.expensesTotal.toFixed(2)}
               </p>
-              <p className="submit-online-amount">预期金额 CNY {plan.expectedAmount}</p>
-              <p className="submit-online-note">= 票面 {plan.expensesTotal.toFixed(2)}{plan.subsidyDays ? ` + 补贴 ${plan.subsidy.toFixed(2)}（${plan.subsidyPerDay}/天 × ${plan.subsidyDays} 天，伙食+市内交通包干）` : "（无行程日期，未计补贴）"}；开单后以财务系统金额总计为准。</p>
-              {summary !== plan.summary && <p className="submit-online-issues">摘要已按你的修改递交：「{summary}」。</p>}
+              <p className="submit-online-amount">预期金额 {plan.expectedAmount ? `CNY ${plan.expectedAmount}` : "待核对"}</p>
+              <p className="submit-online-note">票面 {plan.expensesTotal.toFixed(2)}{plan.subsidyDays ? ` + 预估补贴 ${plan.subsidy.toFixed(2)}（${plan.subsidyPerDay}/天 × ${plan.subsidyDays} 天，伙食+市内交通包干）` : plan.tripPeriodKnown ? "" : "；无法确认往返行程日期，补贴及总额待核对"}；开单后以财务系统金额总计为准。</p>
+              {summary !== plan.summary && /差旅|会议/.test(plan.kind) && <p className="submit-online-issues">摘要将按你的修改递交：「{summary}」。</p>}
             </> : <p className="submit-online-issues">递交清单生成中…</p>}
           </section>
           <section>
@@ -2981,9 +3059,10 @@ function SubmitDialog({ line, records, printLog, unconfirmedPrintHashes, onPrint
             </dl>
             <p className="submit-online-note">以上为 e2e 将在财务系统逐项填写的内容，请递交前核对。</p>
             <label className="submit-auto-submit">
-              <input type="checkbox" checked={autoSubmit} onChange={(e) => setAutoSubmit(e.target.checked)} />
-              草稿就绪后自动提交申请（单号/金额/摘要/项目四重校验通过才提交；取消勾选则回到人工确认）
+              <input type="checkbox" checked={autoSubmit && Boolean(plan?.tripPeriodKnown)} disabled={plan?.tripPeriodKnown === false} onChange={(e) => setAutoSubmit(e.target.checked)} />
+              草稿就绪后自动提交申请（核对单号、金额和项目；取消勾选则回到人工确认）
             </label>
+            {plan?.tripPeriodKnown === false && <p className="submit-online-issues">无法确认完整往返日期，自动提交已关闭；请在财务草稿中核对行程和补贴后再提交。</p>}
           </section>
           <section>
             <h4>财务系统</h4>
@@ -3134,6 +3213,32 @@ function App() {
   const noticeTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(noticeTimer.current), []);
   const [releaseNotesOpen, setReleaseNotesOpen] = useState(false);
+  const [autoUpdateCheck, setAutoUpdateCheck] = useState(() => localStorage.getItem("guanzizai.auto-update-check") !== "false");
+  const [updateAvailable, setUpdateAvailable] = useState(false);
+  useEffect(() => {
+    localStorage.setItem("guanzizai.auto-update-check", String(autoUpdateCheck));
+    if (!autoUpdateCheck) { setUpdateAvailable(false); return; }
+    let lastCheck = 0;
+    let running = false;
+    const controller = new AbortController();
+    const check = async () => {
+      if (document.visibilityState !== "visible" || running || Date.now() - lastCheck < 24 * 60 * 60 * 1000) return;
+      running = true;
+      lastCheck = Date.now();
+      try {
+        const response = await fetch("/api/app-update", { signal: controller.signal });
+        if (response.ok) {
+          const data = await response.json() as { available?: boolean };
+          if (!controller.signal.aborted) setUpdateAvailable(data.available === true);
+        }
+      } catch { /* 自动检查失败不打断使用，下次再试 */ }
+      finally { running = false; }
+    };
+    void check();
+    const timer = window.setInterval(check, 60 * 60 * 1000);
+    document.addEventListener("visibilitychange", check);
+    return () => { controller.abort(); window.clearInterval(timer); document.removeEventListener("visibilitychange", check); };
+  }, [autoUpdateCheck]);
   const [dataLibraryOpen, setDataLibraryOpen] = useState(false);
   const [libraryStatus, setLibraryStatus] = useDataLibrary();
   const [logHistoryOpen, setLogHistoryOpen] = useState(false);
@@ -3222,6 +3327,12 @@ function App() {
         setFinalizingGroup(false);
       }
     })();
+  }, [onlineJob?.state, onlineJob?.group, onlineJob?.finalized]);  // eslint-disable-line react-hooks/exhaustive-deps
+  // 成功后恢复普通卡片；分组递交须先完成拆分收尾，不能提前清掉任务。
+  useEffect(() => {
+    if (!onlineJob || onlineJob.state !== "submitted" || (onlineJob.group && !onlineJob.finalized)) return;
+    if (!onlineJob.group) showNotice(`已提交申请${onlineJob.billNo ? `，单号 ${onlineJob.billNo}` : ""}，可在已递交中跟踪进度`);
+    setOnlineJob(null);
   }, [onlineJob?.state, onlineJob?.group, onlineJob?.finalized]);  // eslint-disable-line react-hooks/exhaustive-deps
   const dismissOnlineJob = (lineId: string) => {
     if (onlineJob?.lineId === lineId) setOnlineJob(null);
@@ -3400,7 +3511,7 @@ function App() {
             updateClassificationJobs(next);
             continue;
           }
-          const status = await response.json() as { state?: string; error?: string; assignments?: ClassificationAssignment[] };
+          const status = await response.json() as { state?: string; error?: string; assignments?: ClassificationAssignment[]; failedCount?: number; skippedCount?: number };
           if (status.state === "running") continue;
           const next = { ...classificationJobs };
           delete next[lineId];
@@ -3409,7 +3520,9 @@ function App() {
             applyClassificationsRef.current(status.assignments);
             await refreshRef.current();
             reconcileLineRef.current(lineId);
-            showNotice(`后台识别完成，已入账 ${status.assignments.length} 份材料`);
+            showNotice(`后台识别完成，已入账 ${status.assignments.length} 份材料${status.failedCount ? `；${status.failedCount} 份识别失败，请重试` : ""}${status.skippedCount ? `；${status.skippedCount} 份已更新，跳过旧识别结果` : ""}`);
+          } else if (status.state === "completed" && status.skippedCount) {
+            showNotice(`${status.skippedCount} 份材料已更新，跳过旧识别结果`);
           } else if (status.state === "failed") {
             showNotice(status.error || "后台识别失败");
           }
@@ -3516,13 +3629,15 @@ function App() {
       const response = await fetch(`/api/normalize-line?folder=${encodeURIComponent(line.folder)}`, { method: "POST" }); const body = await response.json() as { changes?: Array<unknown>; error?: string }; if (!response.ok) throw new Error(body.error || "材料规范命名失败");
       await refresh(); reconcileLine(line.id);
       // 直接拷入文件夹的新文件没有经过上传识别：补跑 AI 归类，让金额进入费用行合计。
-      const materialsResponse = await fetch("/api/materials");
-      const freshRecords = materialsResponse.ok ? await materialsResponse.json() as ReceiptRecord[] : [];
-      const unclassifiedPaths = freshRecords.filter((record) => record.path.startsWith(`${line.folder}/`) && !record.classifiedWorkflowNodeId && !record.classifiedRequirementId).map((record) => record.path).slice(0, 20);
+      const [materialsResponse, metadataResponse] = await Promise.all([fetch("/api/materials"), fetch("/api/receipt-meta")]);
+      if (!materialsResponse.ok || (!metadataResponse.ok && metadataResponse.status !== 404)) throw new Error("无法确认材料归类状态，请稍后重试");
+      const freshRecords = await materialsResponse.json() as ReceiptRecord[];
+      const metadata = metadataResponse.ok ? ((await metadataResponse.json()) as { metadata?: Record<string, ReceiptMeta> }).metadata ?? {} : {};
+      const unclassifiedPaths = unclassifiedMaterialPaths(freshRecords, metadata, line.folder, state.removedPaths);
       let recognizedHint = "";
       if (unclassifiedPaths.length && aiSettings.backend !== "off" && !classificationJobs[line.id]) {
         // 识别转后台任务：刷新立即完成，识别完成后由轮询自动入账。
-        const classifyResponse = await fetch("/api/auto-classify", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ background: true, folder: line.folder, paths: unclassifiedPaths, requirements: lineRequirements(line), contextMaterials: lineClassificationContext(line), backend: aiSettings.backend, model: aiSettings.model, homeCity: userProfiles.find((profile) => profile.id === activeProfileId)?.profile.homeCity?.trim() || "上海" }) });
+        const classifyResponse = await fetch("/api/auto-classify", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ background: true, onlyUnclassified: true, folder: line.folder, paths: unclassifiedPaths, requirements: lineRequirements(line), contextMaterials: lineClassificationContext(line), backend: aiSettings.backend, model: aiSettings.model, homeCity: userProfiles.find((profile) => profile.id === activeProfileId)?.profile.homeCity?.trim() || "上海" }) });
         const classifyBody = await classifyResponse.json() as { jobId?: string };
         if (classifyResponse.ok && classifyBody.jobId) { updateClassificationJobs({ ...classificationJobs, [line.id]: classifyBody.jobId }); recognizedHint = `；${unclassifiedPaths.length} 份新材料正在后台识别`; }
       } else if (unclassifiedPaths.length && aiSettings.backend === "off") { recognizedHint = `，${unclassifiedPaths.length} 份新材料待识别（需开启 AI 后端）`; }
@@ -3605,12 +3720,13 @@ function App() {
   // 进行中归档可能拆分（打开对话框）；已递交不再拆单——点归档即整单归档，停留当前视图便于连续操作。
   const handleArchive = (line: ExpenseLine) => {
     if (archivingPosted) return;
-    if (view === "submitted") { void confirmArchive(line); return; }
+    if (view === "submitted" && allTreasuryBillsPosted(line)) { void confirmArchive(line); return; }
     setArchiveTarget(line);
   };
   const confirmArchive = async (line: ExpenseLine) => {
     try {
-      await moveLine(line, "archived", { postedOnly: line.status === "submitted" });
+      await moveLine(line, "archived", { postedOnly: line.status === "submitted" && allTreasuryBillsPosted(line) });
+      setArchiveTarget(null);
       showNotice(`${line.title} 已归档`);
     } catch (moveError) {
       showNotice(moveError instanceof Error ? moveError.message : "归档失败");
@@ -3694,7 +3810,7 @@ function App() {
       )}
     </section>}
     <section ref={lineBoardRef} className={`line-board line-board--${view}`}>
-      {loading && !lines.length ? <div className="empty-state"><LoaderCircle className="spin" /><span>正在读取本地材料</span></div> : error ? <div className="empty-state"><FileText /><span>{error}</span></div> : lines.length ? lines.map((line) => <ErrorBoundary key={line.id} label={`票据卡 ${line.title}`}><LineCard key={line.id} line={line} records={records} overrides={state.requirementOverrides} formalModel={formalModel} onToggleRequirement={toggleRequirement} onRemoveMaterial={(filePath) => { removeMaterial(filePath); void refresh(); showNotice("已从系统移除该材料；磁盘文件保留，归档时清理"); }} onRefreshLine={(line) => void handleRefreshLine(line)} onRefreshRecords={() => void refresh()} onUpload={(files, requirement) => void handleUpload(line, files, requirement)} onOpenSubmit={(line) => void openSubmit(line)} onAskAi={setAskAiTarget} onArchive={(line) => void handleArchive(line)} onRestore={(line) => void handleRestore(line)} onOpenTemplate={(line, requirement) => void handleOpenTemplate(line, requirement)} onAiWrite={(line, requirement) => setTrafficNoteTarget({ line, requirement })} onOpenEvidenceSearch={(line, requirement) => setEvidenceSearchTarget({ line, requirement })} onChangeKind={(line, kind) => { updateLineKind(line.id, kind); showNotice(`已切换为「${kind}」，材料项已更新；已归类文件保持不变`); }} onSaveElabBills={saveLineElabBills} onSaveProject={saveLineProject} budgets={projectBudgets} pendingUploads={pendingUploads.filter((task) => task.lineId === line.id)} refreshing={refreshingLineId === line.id} treasuryPulsing={treasuryPulse.includes(line.id)} openingTemplate={openingTemplateId.startsWith(`${line.id}:`)} onlineJob={onlineJob && onlineJob.lineId === line.id ? onlineJob : null} onOnlineDecide={(action) => void decideOnlineJob(action)} onDismissOnlineJob={dismissOnlineJob} onStopOnlineJob={() => void stopOnlineJob()} showNotice={showNotice} /></ErrorBoundary>) : <div className="empty-state"><Archive size={28} /><strong>{view === "active" ? "还没有进行中的票据集" : "此处暂时没有内容"}</strong>{view === "active" && <button className="create-button" onClick={() => setNewLineOpen(true)}><Plus size={16} /> 新建票据集</button>}</div>}
+      {loading && !lines.length ? <div className="empty-state"><LoaderCircle className="spin" /><span>正在读取本地材料</span></div> : error ? <div className="empty-state"><FileText /><span>{error}</span></div> : lines.length ? lines.map((line) => <ErrorBoundary key={line.id} label={`票据卡 ${line.title}`}><LineCard key={line.id} researchSignatureAvailable={Boolean(userProfiles.find((profile) => profile.id === activeProfileId)?.profile.signatureUpdated)} researchProfileId={(() => { const p = userProfiles.find((profile) => profile.id === activeProfileId)?.profile; return (p?.organization ?? "").includes("数据科学与工程学院") && `${p?.invoiceTitle ?? ""}${p?.organization ?? ""}`.includes("华东师范大学") ? activeProfileId : undefined; })()} line={line} records={records} overrides={state.requirementOverrides} formalModel={formalModel} onToggleRequirement={toggleRequirement} onRemoveMaterial={(filePath) => { removeMaterial(filePath); void refresh(); showNotice("已从系统移除该材料；磁盘文件保留，归档时清理"); }} onRefreshLine={(line) => void handleRefreshLine(line)} onRefreshRecords={() => void refresh()} onUpload={(files, requirement) => void handleUpload(line, files, requirement)} onOpenSubmit={(line) => void openSubmit(line)} onAskAi={setAskAiTarget} onArchive={(line) => void handleArchive(line)} onRestore={(line) => void handleRestore(line)} onOpenTemplate={(line, requirement) => void handleOpenTemplate(line, requirement)} onAiWrite={(line, requirement) => setTrafficNoteTarget({ line, requirement })} onOpenEvidenceSearch={(line, requirement) => setEvidenceSearchTarget({ line, requirement })} onChangeKind={(line, kind) => { updateLineKind(line.id, kind); showNotice(`已切换为「${kind}」，材料项已更新；已归类文件保持不变`); }} onSaveElabBills={saveLineElabBills} onSaveProject={saveLineProject} budgets={projectBudgets} pendingUploads={pendingUploads.filter((task) => task.lineId === line.id)} refreshing={refreshingLineId === line.id} treasuryPulsing={treasuryPulse.includes(line.id)} openingTemplate={openingTemplateId.startsWith(`${line.id}:`)} onlineJob={onlineJob && onlineJob.lineId === line.id ? onlineJob : null} onOnlineDecide={(action) => void decideOnlineJob(action)} onDismissOnlineJob={dismissOnlineJob} onStopOnlineJob={() => void stopOnlineJob()} showNotice={showNotice} /></ErrorBoundary>) : <div className="empty-state"><Archive size={28} /><strong>{view === "active" ? "还没有进行中的票据集" : "此处暂时没有内容"}</strong>{view === "active" && <button className="create-button" onClick={() => setNewLineOpen(true)}><Plus size={16} /> 新建票据集</button>}</div>}
     </section>
     {newLineOpen && <NewLineDialog onClose={() => setNewLineOpen(false)} onCreate={(title, kind) => { addLine(title, kind); setNewLineOpen(false); showNotice("已创建新的票据集"); }} />}
     {archiveTarget && <ArchiveDialog line={archiveTarget} expenses={formalModel?.expenses.filter((expense) => expense.setId === archiveTarget.id) ?? []} ready={allTreasuryBillsPosted(archiveTarget)} formalModel={formalModel} onClose={() => setArchiveTarget(null)} onArchive={() => void confirmArchive(archiveTarget)} onSplit={(expenseIds, archive) => void handleSplit(archiveTarget, expenseIds, archive)} />}
@@ -3715,7 +3831,7 @@ function App() {
     {laborOpen && <LaborDialog showNotice={showNotice} onClose={() => { setLaborOpen(false); void refreshLaborStatus(); }} />}
     {aiSettingsOpen && <AiSettingsDialog settings={aiSettings} onClose={() => setAiSettingsOpen(false)} onSave={saveAiSettings} onTestSuccess={(test) => { localStorage.setItem(AI_BACKEND_TEST_KEY, JSON.stringify(test)); setAiBackendTest(test); }} />}
     {printSettingsOpen && <PrintSettingsDialog summary={printerSummary} loading={printersLoading} onClose={() => setPrintSettingsOpen(false)} onSelect={savePrinterSelection} onRefresh={refreshPrinters} />}
-    {submitTarget && <SubmitDialog line={submitTarget} userSettings={userSettings} records={records} printLog={printLog} unconfirmedPrintHashes={unconfirmedPrintHashes} onPrintConfirm={handlePrintConfirm} printerSummary={printerSummary} formalModel={formalModel} applicantName={userProfiles.find((profile) => profile.id === activeProfileId)?.profile.chineseName.trim() ?? ""} employeeId={userProfiles.find((profile) => profile.id === activeProfileId)?.profile.employeeId.trim() ?? ""} onClose={() => setSubmitTarget(null)} onPrint={handlePrint} onManualSubmit={handleManualSubmit} onSaveDelivery={saveLineDelivery} onSaveProject={saveLineProject} onSplitLine={(line, expenseIds) => splitLine(line, expenseIds, false)} onOnlineSubmitted={(lineId, jobId, title) => { setOnlineJob({ lineId, jobId, title: title ?? submitTarget.title, state: "running", step: "", progress: 0, billNo: "", error: "", startedAt: Date.now(), logTail: [] }); showNotice("线上递交已启动，卡片将全程显示进度"); }} />}
+    {submitTarget && <SubmitDialog line={submitTarget} userSettings={userSettings} records={records} printLog={printLog} unconfirmedPrintHashes={unconfirmedPrintHashes} onPrintConfirm={handlePrintConfirm} printerSummary={printerSummary} formalModel={formalModel} applicantName={userProfiles.find((profile) => profile.id === activeProfileId)?.profile.chineseName.trim() ?? ""} employeeId={userProfiles.find((profile) => profile.id === activeProfileId)?.profile.employeeId.trim() ?? ""} homeCity={userProfiles.find((profile) => profile.id === activeProfileId)?.profile.homeCity.trim() ?? ""} onClose={() => setSubmitTarget(null)} onPrint={handlePrint} onManualSubmit={handleManualSubmit} onSaveDelivery={saveLineDelivery} onSaveProject={saveLineProject} onSplitLine={(line, expenseIds) => splitLine(line, expenseIds, false)} onOnlineSubmitted={(lineId, jobId, title) => { setOnlineJob({ lineId, jobId, title: title ?? submitTarget.title, state: "running", step: "", progress: 0, billNo: "", error: "", startedAt: Date.now(), logTail: [] }); showNotice("线上递交已启动，卡片将全程显示进度"); }} />}
     {ruleLibraryOpen && <Suspense fallback={null}><RuleLibraryDialog onClose={() => setRuleLibraryOpen(false)} exchangeRates={formalModel?.exchangeRates} onUpdateExchangeRates={(rates) => { updateExchangeRates(rates); showNotice(`已保存 ${rates.length} 个手动汇率；未锁定汇率的费用已同步补齐`); }} onRefreshExchangeRates={async () => { const count = await refreshExchangeRates(); showNotice(`已在线更新 ${count} 个汇率缓存；未锁定汇率的费用已同步补齐`); return count; }} /></Suspense>}
     {userProfilesOpen && (currentWorkspaceId
       ? <WorkspaceSwitcher activeId={currentWorkspaceId} onClose={() => setUserProfilesOpen(false)} onEdit={() => editProfile(currentWorkspaceId!)} onLibrary={libraryStatus ? () => { setUserProfilesOpen(false); setDataLibraryOpen(true); } : undefined} />
@@ -3728,11 +3844,11 @@ function App() {
       {askAiTarget && <AskAiDialog line={askAiTarget} settings={aiSettings} onClose={() => setAskAiTarget(null)} />}
       {evidenceSearchTarget && <EvidenceSearchDialog line={evidenceSearchTarget.line} requirement={evidenceSearchTarget.requirement} settings={aiSettings} onClose={() => setEvidenceSearchTarget(null)} onLinked={(path, metadata, name) => { updateMeta(path, metadata); void refresh(); showNotice(`已指定费用清单 ${name}`); }} />}
     {materialSearchOpen && <MaterialSearchDialog records={records} lines={state.lines} views={VIEWS} onClose={() => setMaterialSearchOpen(false)} />}
-    <button type="button" className="app-version" title="应用版本" aria-haspopup="dialog" onClick={() => setReleaseNotesOpen(true)}>v{appVersion}</button>
+    <button type="button" className={`app-version ${updateAvailable ? "has-update" : ""}`} title={updateAvailable ? "发现新版本" : "应用版本"} aria-haspopup="dialog" onClick={() => setReleaseNotesOpen(true)}>v{appVersion}</button>
     {dataLibraryOpen && libraryStatus && <div className="dialog-backdrop" role="presentation" onMouseDown={() => setDataLibraryOpen(false)}><section className="new-line-dialog data-library-dialog" role="dialog" aria-modal="true" aria-labelledby="data-library-title" onMouseDown={(event) => event.stopPropagation()}><header><div><span>DATA LIBRARY</span><h2 id="data-library-title">数据目录与备份</h2></div><button type="button" className="icon-button" aria-label="关闭数据目录与备份" onClick={() => setDataLibraryOpen(false)}><X size={19} /></button></header><DataLibraryPanel status={libraryStatus} onChange={setLibraryStatus} /></section></div>}
     {logHistoryOpen && <Suspense fallback={null}><LogHistoryDialog onClose={() => setLogHistoryOpen(false)} /></Suspense>}
-    {releaseNotesOpen && <ReleaseNotesDialog version={appVersion} onClose={() => setReleaseNotesOpen(false)} />}
-    {notice && <div className="toast"><CheckCircle2 size={17} />{notice}</div>}
+    {releaseNotesOpen && <ReleaseNotesDialog version={appVersion} onClose={() => setReleaseNotesOpen(false)} autoCheck={autoUpdateCheck} onAutoCheckChange={setAutoUpdateCheck} onUpdateResult={setUpdateAvailable} />}
+    {notice && <GlobalNotice message={notice} />}
     {/* 调试终端暂不显示，反馈入口在历史日志。
     <TerminalConsole />
     */}

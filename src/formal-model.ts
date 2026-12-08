@@ -164,16 +164,25 @@ export function isTransportVoucherNaming(name: string, nodeId: string): boolean 
 }
 
 /** elab 前置单（资产入账单/软件服务费报账单）不是消费凭证——不生成费用、不参与支付配对。 */
-export function isPreapprovalEvidence(record: { classifiedWorkflowNodeId?: string; classifiedRequirementId?: string }) {
-  const nodeId = record.classifiedWorkflowNodeId ?? record.classifiedRequirementId ?? "";
-  return nodeId === "low-value-gear-elab" || nodeId === "cloud-services-csf";
-};
+function preapprovalNode(record: { classifiedWorkflowNodeId?: string | null; classifiedRequirementId?: string | null; name?: string; path?: string }): string | undefined {
+  const nodeId = record.classifiedWorkflowNodeId ?? record.classifiedRequirementId;
+  if (nodeId === "low-value-gear-elab" || nodeId === "cloud-services-csf") return nodeId;
+  // 自动下载文件名包含单据系统和编号，元数据尚未写入时也能稳定识别。
+  const name = (record.name ?? record.path?.split(/[\\/]/).pop() ?? "");
+  if (/^\d{4}-\d{2}-\d{2}_elab_HC\d+_资产入账单(?:_|\.)/i.test(name)) return "low-value-gear-elab";
+  if (/^\d{4}-\d{2}-\d{2}_elab_CSF\d+_报账单(?:_|\.)/i.test(name)) return "cloud-services-csf";
+  return undefined;
+}
+
+export function isPreapprovalEvidence(record: { classifiedWorkflowNodeId?: string | null; classifiedRequirementId?: string | null; name?: string; path?: string }) {
+  return Boolean(preapprovalNode(record));
+}
 
 /** 清除模型里前置单证据误建的费用/配对链接（报账单非消费凭证）。evidence 保留：材料仍在册，
  * 递交面板按 NODE_BINDINGS 把报账单归入对应财务流程组；误删 evidence 会让它掉进「未关联费用材料」。 */
-export function stripPreapprovalArtifacts<T extends { evidence: Array<{ id: string; workflowNodeId?: string | null }>; expenses: Array<{ id: string }>; links: Array<{ evidenceId: string }> }>(model: T): T {
+export function stripPreapprovalArtifacts<T extends { evidence: Array<{ id: string; workflowNodeId?: string | null; path?: string }>; expenses: Array<{ id: string }>; links: Array<{ evidenceId: string }> }>(model: T): T {
   const preapprovalIds = new Set(
-    model.evidence.filter((item) => item.workflowNodeId === "low-value-gear-elab" || item.workflowNodeId === "cloud-services-csf").map((item) => item.id),
+    model.evidence.filter((item) => isPreapprovalEvidence({ classifiedWorkflowNodeId: item.workflowNodeId, path: item.path })).map((item) => item.id),
   );
   if (!preapprovalIds.size) return model;
   return {
@@ -188,7 +197,7 @@ function expenseFromRecord(record: ReceiptRecord, setId: string, evidenceId: str
   const amountCny = rate && record.amount != null ? record.amount * rate.cnyRate : undefined;
   const classification = expenseTypeIdForClassification(record.expenseClassification);
   const nodeId = record.classifiedWorkflowNodeId ?? record.classifiedRequirementId;
-  const typeId = classification === "other" ? expenseTypeForNode(nodeId) ?? classification : classification;
+  const typeId = nodeId === "low-value-gear-invoice" && classification === "office-equipment" ? "low-value-gear" : classification === "other" ? expenseTypeForNode(nodeId) ?? classification : classification;
   return { id: `expense:${evidenceId}`, setId, typeId, merchant: record.issuer, occurredAt: record.invoiceDate, amount: record.amount, currency: record.currency, amountCny, exchangeRate: rate ? { cnyRate: rate.cnyRate, cachedAt: rate.updatedAt, source: rate.source } : undefined, status: rate || record.currency === "CNY" ? "identified" : "needs-rate" };
 }
 
@@ -329,6 +338,15 @@ const SUBSCRIPTION_SCHEDULES: Partial<Record<string, { primaryNode: string; proj
   "cloud-fee-schedule": { primaryNode: "cloud-invoice" },
 };
 
+/** 历史节点名不代表服务商；仅根据材料实际内容区分订阅项目。 */
+function subscriptionProvider(value: string): string {
+  if (/google|gemini|谷歌/i.test(value)) return "google";
+  if (/chatgpt|openai/i.test(value)) return "openai";
+  if (/claude|anthropic/i.test(value)) return "anthropic";
+  if (/智谱|bigmodel/i.test(value)) return "zhipu";
+  return "";
+}
+
 function attachSubscriptionFeeSchedules(model: FormalModelState, state: PersistedState) {
   const feeSchedules = model.evidence.filter((item) => item.typeId === "fee-schedule");
   const primaryByExpense = new Map(model.links.filter((link) => link.role === "primary").map((link) => [link.expenseId, link.evidenceId]));
@@ -345,18 +363,26 @@ function attachSubscriptionFeeSchedules(model: FormalModelState, state: Persiste
       const binding = SUBSCRIPTION_SCHEDULES[node];
       if (!binding && node) continue;
       const projectName = normalizedText(`${schedule.extracted.issuer ?? ""} ${schedule.path.split("/").pop() ?? ""}`);
+      const scheduleProvider = subscriptionProvider(`${schedule.extracted.issuer ?? ""} ${schedule.path.split("/").pop() ?? ""}`);
       const sameProject = expenses.filter((expense) => {
         const primary = evidenceById.get(primaryByExpense.get(expense.id) ?? "");
-        if (binding?.project && primary?.workflowNodeId === binding.primaryNode) return true;
-        if (binding?.project) {
-          return binding.project.test(`${expense.merchant ?? ""} ${primary?.path.split("/").pop() ?? ""}`);
+        const primaryText = `${expense.merchant ?? ""} ${primary?.extracted.issuer ?? ""} ${primary?.path.split("/").pop() ?? ""}`;
+        const provider = subscriptionProvider(primaryText);
+        if (scheduleProvider) return scheduleProvider === provider;
+        if (binding?.project && primary?.workflowNodeId === binding.primaryNode) {
+          return !provider || (node === "chatgpt-fee-schedule" ? provider === "openai" : node === "zhipu-fee-schedule" && provider === "zhipu");
         }
+        if (provider) return false;
         const merchant = normalizedText(expense.merchant ?? primary?.extracted.issuer);
         return merchant.length >= 2 && projectName.includes(merchant);
       });
-      const selected = schedule.feeScheduleReferencedAt && binding
-        ? expenses.filter((expense) => evidenceById.get(primaryByExpense.get(expense.id) ?? "")?.workflowNodeId === binding.primaryNode)
-        : [];
+      // 历史上用户选中的、名称不含服务商的 ChatGPT 清单仍可复用；有明确服务商时绝不跨项目。
+      const selected = schedule.feeScheduleReferencedAt && binding && !scheduleProvider
+        ? expenses.filter((expense) => {
+          const primary = evidenceById.get(primaryByExpense.get(expense.id) ?? "");
+          const provider = subscriptionProvider(`${expense.merchant ?? ""} ${primary?.path ?? ""}`);
+          return primary?.workflowNodeId === binding.primaryNode && (!binding.project || provider === "openai");
+        }) : [];
       const inSameSubfolder = expenses.filter((expense) => materialFolder(schedule.path) !== line.folder
         && primaryEvidenceFolder(model, expense) === materialFolder(schedule.path));
       const targets = binding?.project
@@ -507,7 +533,7 @@ export function migrateLegacyState(state: PersistedState, records: ReceiptRecord
     const id = recordEvidenceId(record, state.lines);
     if (model.evidence.some((evidence) => evidence.id === id)) continue;
     const typeId = classifyEvidenceType(record);
-    model.evidence.push({ id, contentHash: record.contentHash || record.path, path: record.path, typeId, extracted: { amount: record.amount, currency: record.currency, issuer: record.issuer, documentDate: record.invoiceDate, ...(record.paymentDate || record.paymentDateBlocked !== undefined ? { paymentDate: record.paymentDate, paymentDateBlocked: record.paymentDateBlocked } : {}), ...(record.flightSegments ? { flightSegments: record.flightSegments } : {}), ...(record.rebookingFeeAmount !== undefined ? { rebookingFeeAmount: record.rebookingFeeAmount } : {}) }, workflowNodeId: record.classifiedWorkflowNodeId ?? record.classifiedRequirementId, reason: record.classificationReason, ...(typeId === "fee-schedule" ? { feeScheduleReferencedAt: feeScheduleReference(record) } : {}) });
+    model.evidence.push({ id, contentHash: record.contentHash || record.path, path: record.path, typeId, extracted: { amount: record.amount, currency: record.currency, issuer: record.issuer, documentDate: record.invoiceDate, ...(record.paymentDate || record.paymentDateBlocked !== undefined ? { paymentDate: record.paymentDate, paymentDateBlocked: record.paymentDateBlocked } : {}), ...(record.flightSegments ? { flightSegments: record.flightSegments } : {}), ...(record.rebookingFeeAmount !== undefined ? { rebookingFeeAmount: record.rebookingFeeAmount } : {}) }, workflowNodeId: preapprovalNode(record) ?? record.classifiedWorkflowNodeId ?? record.classifiedRequirementId, reason: record.classificationReason, ...(typeId === "fee-schedule" ? { feeScheduleReferencedAt: feeScheduleReference(record) } : {}) });
     const line = state.lines.find((item) => record.path.startsWith(`${item.folder}/`));
     if (!line || record.amount == null || !["invoice", "receipt", "transport-ticket"].includes(typeId) || isPreapprovalEvidence(record) || isTransportVoucherNaming(record.name, record.classifiedWorkflowNodeId ?? record.classifiedRequirementId ?? "")) continue;
     const expense = expenseFromRecord(record, line.id, id, model.exchangeRates);
@@ -546,7 +572,7 @@ function expenseTypeForNode(nodeId?: string) {
 
 /** 先用航段消歧。航段冲突或有多个同等候选时，金额不能盖过更强的证据。 */
 function flightItineraryMatches(model: FormalModelState, sets: ExpenseLine[], primaryIds: ReadonlySet<string>, evidenceById: ReadonlyMap<string, Evidence>) {
-  const matches = new Map<string, string | undefined>();
+  const matches = new Map<string, string[]>();
   const flightExpenses = model.expenses.filter((expense) => expense.typeId === "air-transport" || expense.typeId === "other");
   for (const item of model.evidence) {
     if (primaryIds.has(item.id) || (item.typeId !== "itinerary" && !["outbound-transport", "return-transport"].includes(item.workflowNodeId ?? ""))) continue;
@@ -562,18 +588,22 @@ function flightItineraryMatches(model: FormalModelState, sets: ExpenseLine[], pr
           ? normalizeFlightSegments(proof.extracted.flightSegments) ?? [] : [];
       });
       if (!booked.length) return [];
-      const score = Math.min(...segments.map((segment) => Math.max(...booked.map((other) => flightSegmentMatch(segment, other)))));
-      return [{ expense, score }];
+      return [{ expense, booked }];
     });
     if (!candidates.length) continue;
-    const bestScore = Math.max(...candidates.map(({ score }) => score));
-    const best = candidates.filter(({ score }) => score > 0 && score === bestScore);
-    matches.set(item.id, best.length === 1 ? best[0].expense.id : undefined);
+    const selected = new Set<string>();
+    for (const segment of segments) {
+      const scored = candidates.map(({ expense, booked }) => ({ expense, score: Math.max(...booked.map((other) => flightSegmentMatch(segment, other))) }));
+      const bestScore = Math.max(...scored.map(({ score }) => score));
+      const best = scored.filter(({ score }) => score > 0 && score === bestScore);
+      if (best.length === 1) selected.add(best[0].expense.id);
+    }
+    matches.set(item.id, [...selected]);
   }
   return matches;
 }
 
-function attachLegacyExactSupport(model: FormalModelState, sets: ExpenseLine[], primaryByExpense: ReadonlyMap<string, Evidence>, flightMatches: ReadonlyMap<string, string | undefined>) {
+function attachLegacyExactSupport(model: FormalModelState, sets: ExpenseLine[], primaryByExpense: ReadonlyMap<string, Evidence>, flightMatches: ReadonlyMap<string, string[]>) {
   const paymentTypes: Partial<Record<string, ExpenseTypeId>> = {
     "registration-payment": "conference-registration",
     "membership-payment": "membership-fee",
@@ -756,8 +786,8 @@ function attachSupportEvidence(model: FormalModelState, state: PersistedState) {
       model.links.push({ evidenceId: item.id, expenseId: expense.id, role: item.typeId === "itinerary" ? "itinerary" : "paired-support" });
     }
   }
-  for (const [evidenceId, expenseId] of flightMatches) {
-    if (expenseId) model.links.push({ evidenceId, expenseId, role: "itinerary" });
+  for (const [evidenceId, expenseIds] of flightMatches) {
+    for (const expenseId of expenseIds) model.links.push({ evidenceId, expenseId, role: "itinerary" });
   }
   attachLegacyExactSupport(model, state.lines, primaryByExpense, flightMatches);
   attachConvertedPaymentEvidence(model, state.lines);
@@ -799,7 +829,7 @@ function migrateOfficePurchaseNodes(model: FormalModelState): FormalModelState {
 }
 
 export function reconcileFormalModel(model: FormalModelState, state: PersistedState, records: ReceiptRecord[]): FormalModelState {
-  model = migrateOfficePurchaseNodes(model);
+  model = stripPreapprovalArtifacts(migrateOfficePurchaseNodes(model));
   const migratedFeeScheduleIds = new Map<string, string>();
   const liveOwners = new Map(state.lines.map((line) => [line.id, line]));
   const expenseOwners = new Map(model.expenses.map((expense) => [expense.id, expense.setId]));
@@ -825,7 +855,7 @@ export function reconcileFormalModel(model: FormalModelState, state: PersistedSt
   for (const record of records) {
     const id = recordEvidenceId(record, state.lines);
     const current = byId.get(id);
-    const recordNodeId = record.classifiedWorkflowNodeId ?? record.classifiedRequirementId;
+    const recordNodeId = preapprovalNode(record) ?? record.classifiedWorkflowNodeId ?? record.classifiedRequirementId;
     const next: Evidence = { id, contentHash: record.contentHash || record.path, path: record.path, typeId: classifyEvidenceType(record), extracted: { amount: record.amount, currency: record.currency, issuer: record.issuer, documentDate: record.invoiceDate, ...(record.paymentDate || record.paymentDateBlocked !== undefined ? { paymentDate: record.paymentDate, paymentDateBlocked: record.paymentDateBlocked } : {}), ...(record.flightSegments ? { flightSegments: record.flightSegments } : {}), ...(record.rebookingFeeAmount !== undefined ? { rebookingFeeAmount: record.rebookingFeeAmount } : {}) }, workflowNodeId: recordNodeId, reason: record.classificationReason };
     if (next.typeId === "fee-schedule") next.feeScheduleReferencedAt = record.feeScheduleReferencedAt
       ?? current?.feeScheduleReferencedAt ?? feeScheduleReference(record);
@@ -857,13 +887,14 @@ export function reconcileFormalModel(model: FormalModelState, state: PersistedSt
       ? state.lines.find((line) => line.folder && item.path.startsWith(`${line.folder}/`))
       : undefined;
     const owned = owner ? { ...expense, setId: owner.id } : expense;
+    if (owned.typeId === "office-equipment" && item?.workflowNodeId === "low-value-gear-invoice") return { ...owned, typeId: "low-value-gear" as const };
     if (owned.typeId !== "other" && owned.typeId) return owned;
     const typeId = expenseTypeForNode(item?.workflowNodeId);
     return typeId ? { ...owned, typeId, merchant: owned.merchant ?? item?.extracted.issuer, occurredAt: owned.occurredAt ?? item?.extracted.documentDate } : owned;
   });
   // 费用去重：同一票据集内类型+金额一致的费用合并为一条（rename 后 contentHash 回退 path、
   // AI 多轮识别曾把同一张发票生成多笔费用），冗余费用的链接并入保留条后删除。
-  // key 必须含 occurredAt：逐月同额订阅（8 月与 9 月各一笔 SGD30→158.53）是不同消费，
+  // key 必须含 occurredAt：逐月同额订阅是不同消费，
   // 缺时间维度会把后者当「同一张发票的多轮识别重复」合并删除，证据 primary 链接被 remap 到前者，
   // 此后补建逻辑被「已有 primary」永久挡住（2026-09 9 月 ChatGPT 费用凭空消失实证）。
   const expenseKey = (expense: Expense) => `${expense.setId ?? ""}|${expense.typeId}|${expense.amountCny ?? ""}|${expense.occurredAt ?? ""}|${expense.merchant ?? ""}`;

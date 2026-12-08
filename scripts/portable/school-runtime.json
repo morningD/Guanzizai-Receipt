@@ -15,8 +15,14 @@
   "tools/receipt_runtime.py",
   "tools/requirements-school.txt",
   "tools/submit_draft.py",
+  "tools/submission_performance.py",
+  "tools/travel_submission_counts.py",
+  "tools/finance_submission.py",
+  "tools/travel_navigation.py",
   "tools/sync_elab_hc_status.py",
   "tools/windows-materials.ps1",
   "treasury_research/fetch_bill_status.py",
-  "treasury_research/poll_daily.py"
+  "treasury_research/poll_daily.py",
+  "tools/research_note_doc.py",
+  "templates/research-necessity.docx"
 ]

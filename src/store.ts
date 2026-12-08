@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { startVisibleSync } from "./visible-sync";
 import { DAILY_WORKFLOW_VERSION, DAILY_REQUIREMENT_GROUPS, DAILY_REQUIREMENTS, DOMESTIC_CONFERENCE_GROUPS, DOMESTIC_CONFERENCE_REQUIREMENTS, DOMESTIC_TRIP_GROUPS, DOMESTIC_TRIP_REQUIREMENTS, ICME_REQUIREMENT_GROUPS, INTERNATIONAL_ATTACHMENTS, INTERNATIONAL_REQUIREMENTS } from "./data";
 import { DEFAULT_BATCHES, DEFAULT_LINES, INITIAL_METADATA, TRAVEL_CASES } from "./legacy-data";
 import type {
@@ -20,6 +21,7 @@ import { upgradeLineRequirements } from "./node-registry";
 import { lineBillNos, mergeTreasurySnapshot, restoreArchiveDestination } from "./treasury-sync";
 import { emptyFormalModel, migrateLegacyState, reconcileFormalModel, stripPreapprovalArtifacts, type ExchangeRateCache, type FormalModelState } from "./formal-model";
 import { currentWorkspaceId, workspacePath, workspaceStorageKey } from "./workspace-client";
+import { uniqueLineFolder } from "./line-folder";
 
 const portable = import.meta.env.MODE === "portable";
 const serverAuthoritative = portable || Boolean(currentWorkspaceId);
@@ -90,7 +92,7 @@ function inferCategory(material: MaterialFile): ReceiptCategory {
   ) {
     return "差旅";
   }
-  if (/openai|chatgpt|claude|anthropic|receipt-\d/.test(value)) return "AI 订阅";
+  if (/openai|chatgpt|claude|anthropic|google\s*ai|gemini|receipt-\d/.test(value)) return "AI 订阅";
   if (/随身wifi|移动wifi|5g随身|转接头|充电器|扩展坞|移动硬盘|台灯|u盘|数据线|读卡器|鼠标垫|插线板/i.test(value)) return "低值易耗品";
   if (/六六云|云服务|cloud|vpn|wifi/.test(value)) return "云服务";
   if (/打车|出租|滴滴|交通/.test(value)) return "市内交通";
@@ -237,7 +239,7 @@ export function useReceiptStore() {
   materialsRef.current = materials;
   // 服务器 merge 完成前禁止持久化 effect 写回 server：防止新环境首帧把 DEFAULT_LINES 常量快照当真实状态覆盖服务器副本（folder 回滚事故的写入端）。
   const serverMergeDoneRef = useRef(false);
-  const refreshRef = useRef<(() => void) | null>(null);
+  const refreshRef = useRef<(() => Promise<void>) | null>(null);
   const [state, setState] = useState<PersistedState>(loadState);
   const removedPathsRef = useRef(state.removedPaths ?? {});
   removedPathsRef.current = state.removedPaths ?? {};
@@ -281,7 +283,6 @@ export function useReceiptStore() {
     const aligned = new Map((sanitized.sets ?? [])
       .filter((entry) => lineBillNos(entry).length > 0 || Boolean(entry.treasuryBills?.length) || typeof entry.treasuryStatus === "string" || Boolean(entry.archivedAt || entry.lastArchiveRestore))
       .map((entry) => [entry.id, entry]));
-    const alignedByFolder = new Map([...aligned.values()].filter((entry) => typeof entry.folder === "string").map((entry) => [entry.folder, entry]));
     const tombstones = payload.model.removedSetIds ?? [];
     if (!aligned.size && !tombstones.length) return true;
     // 吸收 folder 前校验该目录下确有材料：model.sets.folder 是快照，可能落后于实际文件布局；
@@ -298,7 +299,7 @@ export function useReceiptStore() {
       }
       const pulsed: string[] = [];
       lines = lines.map((line) => {
-        const source = aligned.get(line.id) ?? (line.folder ? alignedByFolder.get(line.folder) : undefined);
+        const source = aligned.get(line.id);
         if (!source) return line;
         const next = mergeTreasurySnapshot(line, source, absorbedFolder(source, line.folder));
         if (next === line) return line;
@@ -384,7 +385,7 @@ export function useReceiptStore() {
     })();
     // 定期对齐（2026-09-19）：登记字段（elabBills/treasuryBillNo/status/folder）以服务器为准——
     // 拆分迁移/registry 剥离/别的窗口的修改，30s 内自动同步到所有打开的窗口（旧快照洗数据问题的最终解）。
-    const timer = setInterval(async () => {
+    const stopSync = startVisibleSync(document, async () => {
       try {
         const res = await fetch('/api/receipt-lines');
         if (!res.ok) return;
@@ -402,19 +403,11 @@ export function useReceiptStore() {
           return changed ? { ...current, lines: merged } : current;
         });
         // 归属变化会连带材料清单（records 来自 receipt-meta）——检测到变化时刷新一次 records
-        if (refreshRef.current) refreshRef.current();
-        // model 缓存同步对齐：服务端拆分/迁移会改 expenses.setId——浏览器旧缓存经 reconcile 回写会洗掉
-        // 服务端改动（2026-09-19 低耗拆分实证），必须同周期拉 model-state 刷新本地 formalModel。
-        try {
-          const modelRes = await fetch('/api/model-state');
-          if (modelRes.ok) {
-            const modelBody = await modelRes.json() as { model?: FormalModelState | null };
-            if (modelBody.model) setFormalModel(stripPreapprovalArtifacts(modelBody.model));
-          }
-        } catch { /* model 对齐失败跳过 */ }
+        // refresh 同时拉取模型，避免同一轮重复读取；保留服务器对齐保护。
+        if (refreshRef.current) await refreshRef.current();
       } catch { /* 服务器不可达：跳过本轮 */ }
-    }, 30_000);
-    return () => clearInterval(timer);
+    });
+    return stopSync;
   }, []);
 
   useEffect(() => {
@@ -685,7 +678,7 @@ export function useReceiptStore() {
       workflowId: workflowForLine({ kind } as ExpenseLine).id,
       workflowVersion: workflowForLine({ kind } as ExpenseLine).version,
     };
-    setState((current) => ({ ...current, lines: [line, ...current.lines] }));
+    setState((current) => ({ ...current, lines: [{ ...line, folder: uniqueLineFolder(line.folder, [...current.lines.map((item) => item.folder), ...materialsRef.current.map((item) => item.path)]) }, ...current.lines] }));
   }, []);
 
   const updateLineStatus = useCallback((lineId: string, status: ExpenseLine["status"]) => {
@@ -785,6 +778,7 @@ export function useReceiptStore() {
               folder: body.folder,
               status: (destination === "restore" ? (body.status as ExpenseLine["status"]) : destination === "submitted" ? "submitted" : "archived"),
               archivedAt: destination === "archived" ? body.archivedAt ?? item.archivedAt : undefined,
+              archivedFromStatus: destination === "archived" ? (line.status === "submitted" ? "submitted" : "active") : undefined,
               lastArchiveRestore: body.restoredAt
                 ? { archivedAt: line.archivedAt, restoredAt: body.restoredAt }
                 : item.lastArchiveRestore,

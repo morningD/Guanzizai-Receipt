@@ -82,7 +82,7 @@ export function parseRailwayInvoice(rawText: string): { invoiceNo: string; from:
   for (const station of stations.slice(1)) { if (station !== from) { to = station; break; } }
   const trainNo = text.match(/\b([GDC]\d{1,5})\b/)?.[1] ?? "";
   // 版式中开票日期在前、乘车日期在后；乘车日期带"HH:MM开"的开车时间，以此锚定。
-  const date = text.match(/(\d{4}年\d{2}月\d{2}日)\s*\d{1,2}:\d{2}开/)?.[1]?.replace(/年|月/g, "-").replace("日", "") ?? text.match(/(\d{4}-\d{2}-\d{2})/)?.[1] ?? "";
+  const date = text.match(/(\d{4}年\d{1,2}月\d{1,2}日)\s*\d{1,2}:\d{2}开/)?.[1]?.replace(/年|月/g, "-").replace("日", "").split("-").map((part, index) => index ? part.padStart(2, "0") : part).join("-") ?? "";
   if (!from || !to) return null;
   return { invoiceNo, from, to, trainNo, date, amount: Number.isFinite(amount) ? amount : Number.NaN };
 }
@@ -131,7 +131,7 @@ export function inferEvidenceNodeId(typeId: string, workflowNodeId: string | und
     if (/会员费标准|会员费清单/.test(name)) return "membership-fee-list";
     if (/智谱|bigmodel/i.test(name)) return "zhipu-fee-schedule";
     if (/chatgpt|openai/i.test(name)) return "chatgpt-fee-schedule";
-    if (/套餐价格|订阅价格/.test(name)) return "chatgpt-fee-schedule";
+    if (/套餐价格|订阅价格/.test(name)) return "cloud-fee-schedule";
     if (/产品页面|服务价格/.test(name)) return "cloud-fee-schedule";
   }
   return "";

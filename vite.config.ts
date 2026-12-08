@@ -11,7 +11,7 @@ import { createWorkspaceDispatcher } from "./server/workspace-dispatch";
 function localMaterialsPlugin(): Plugin {
   const middleware = createLocalMaterialsMiddleware();
   const root = path.resolve(process.env.RECEIPT_DATA_ROOT || process.cwd());
-  const workspaceCatalog = createWorkspaceCatalog(root);
+  const workspaceCatalog = createWorkspaceCatalog(root, undefined, undefined, undefined, (event, status) => deviceDiagnostics.record({ level: status >= 500 ? "error" : status >= 400 ? "warn" : "info", scope: "workspace", event, status }));
   const workspaceDispatch = createWorkspaceDispatcher(root);
   const catalogRoute = (request: Parameters<typeof middleware>[0], response: Parameters<typeof middleware>[1], next: Parameters<typeof middleware>[2]) => {
     if (new URL(request.url ?? "/", "http://localhost").pathname !== "/api/workspaces") { next(); return; }

@@ -1,4 +1,13 @@
+import { moveMaterialFolder } from "./material-link-move";
+import { researchNotePrompt } from "./research-note-prompt";
+import { csfSnapshotResearchLine, parseCsfPrintedBill, selectResearchNoteLines, validateCsfDetailSnapshot } from "./csf-research-note";
+import { assertElabPaymentBasis, elabPayment, elabServiceName } from "./elab-payment";
+import { invoiceQuantity, elabUnitPrice } from "./elab-quantity";
+import { isDeepStrictEqual } from "node:util";
+import { railwayTravelSegment, travelDestination, travelPeriod, travelSubmitDescription, travelSubmitSummary } from "./travel-submit-text";
+import { mapSettledWithLimit } from "../src/bounded-concurrency";
 import type { LocalSpan } from "./telemetry";
+import { businessFailureCategory, businessOperation } from "../src/business-log";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { constants as fsConstants, createReadStream, existsSync, realpathSync, promises as fs } from "node:fs";
 import { execFile, spawn } from "node:child_process";
@@ -9,9 +18,10 @@ import os from "node:os";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { promisify } from "node:util";
+import { StringDecoder } from "node:string_decoder";
 import path from "node:path";
 import { classifiedReceiptMetadata, elabApprovedFromText, elabBillNoFromText, elabTotalFromText, forcedClassificationRequirement, invoiceTotalFromText, invoiceRebookingFeeFromText, parseRailwayInvoice, railwayTravelDirection } from "../src/classification-rules";
-import { flightSegmentsFromText, normalizeFlightSegments } from "../src/flight-segments";
+import { flightSegmentsFromText, normalizeFlightSegments, normalizeRecognizedFlightSegments } from "../src/flight-segments";
 import { FINANCE_ATTACHMENT_LIMIT } from "../src/reimbursement-policy";
 import { applySearchReply, feeScheduleCandidates, isFeeScheduleLike, parseEvidenceSearchReply, type EvidenceIndexItem } from "../src/evidence-search";
 import { automaticClassificationName, suggestImportedFilename, type ClassificationNaming } from "../src/import-naming";
@@ -503,7 +513,7 @@ const FILENAME_GROUP_FALLBACK: Array<[RegExp, string]> = [
   [/显示器|设备申购|固定资产/i, "其它（直接财务）"],
 ];
 
-async function buildSubmitPlan(root: string, lineId: string, applicantName: string, employeeNo: string, group?: string, deliveryHint?: { campus?: string; approver?: string }, workspaceRestricted = false) {
+export async function buildSubmitPlan(root: string, lineId: string, applicantName: string, employeeNo: string, group?: string, deliveryHint?: { campus?: string; approver?: string }, workspaceRestricted = false, homeCity = "") {
   const model = await readFormalModel(root) as Partial<FormalModelState> | null;
   const linesDoc = JSON.parse(await fs.readFile(path.join(root, "data", "receipt-lines.json"), "utf8").catch(() => "{}")) as { lines?: Array<Record<string, unknown>> };
   const metaDoc = JSON.parse(await fs.readFile(path.join(root, "data", "receipt-meta.json"), "utf8").catch(() => "{}")) as { metadata?: Record<string, Record<string, unknown>> };
@@ -597,10 +607,12 @@ async function buildSubmitPlan(root: string, lineId: string, applicantName: stri
   }
   const expensesTotal = lineExpenses.filter((expense) => typeof expense.amountCny === "number" && (!group || groupExpenseTypeIds.has(String(expense.typeId ?? "")))).reduce((sum, expense) => sum + (expense.amountCny ?? 0), 0);
   // 附件补充说明（递交清单可编辑）：按材料构成 + 出差基本信息自动草拟，递交前经用户确认。
+  const selectedPaths = new Set([...invoicePaths, ...attachmentPaths]);
   const materials: Array<{ node: string; name: string; issuer: string }> = [];
   for (const [p, m] of Object.entries(metaDoc.metadata ?? {})) {
     if (!p.startsWith(`${folder}/`)) continue;
     if (!existsSync(path.join(root, p))) continue;
+    if (!selectedPaths.has(p)) continue;
     materials.push({ node: String(m.classifiedWorkflowNodeId ?? m.classifiedRequirementId ?? ""), name: p.split("/").pop() ?? "", issuer: String(m.issuer ?? "") });
   }
   const has = (node: string) => materials.some((mat) => mat.node === node);
@@ -615,50 +627,44 @@ async function buildSubmitPlan(root: string, lineId: string, applicantName: stri
   const vouchers = materials.filter((mat) => mat.node === "outbound-transport" || mat.node === "return-transport");
   if (vouchers.length) {
     const roundTrip = vouchers.some((mat) => mat.name.includes("往返")) || (vouchers.some((mat) => mat.node === "outbound-transport") && vouchers.some((mat) => mat.node === "return-transport"));
-    parts.push(`${vouchers.length > 1 ? "" : ""}${roundTrip ? "往返" : "去程"}交通凭证`);
+    const direction = roundTrip ? "往返" : vouchers[0].node === "return-transport" ? "返程" : "去程";
+    parts.push(`${direction}交通凭证`);
   }
   if (has("lodging-payment") && !has("hotel-invoice")) parts.push("住宿支付凭证");
   // 会议信息：主办方取会议通知 issuer，活动简称取文件名中的拉丁活动段（如 NEW-data 2026）。
   const notice = materials.find((mat) => mat.node === "conference-notice");
   const activity = notice?.name.match(/_([A-Za-z][A-Za-z0-9-]*(?: ?\d{4})?)[._]/)?.[1] ?? "";
   const organizer = notice?.issuer ?? "";
-  // 差旅补贴（华师财〔2024〕2号 第19/21条，贵阳单实测 180/天 ×2 吻合）：伙食 100/天 + 市内交通 80/天；藏青新伙食 120/天 → 200/天。
-  // 天数 = 出差自然天数包干，由费用发生日期（票据日期）首末推断。
-  // 出差天数以费用日期 + 去/返程凭证日期并集的首末推断（费用日期可能只覆盖落脚日；删掉某笔费用不应改变包干天数——贵阳携程凭证 8/25 即出发日）。
-  const occurredDates = [...new Set([
-    ...(model?.expenses ?? []).filter((expense) => expense.setId === lineId && expense.occurredAt).map((expense) => String(expense.occurredAt).slice(0, 10)),
-    ...Object.entries(metaDoc.metadata ?? {})
-      .filter(([p, m]) => p.startsWith(`${folder}/`) && ["outbound-transport", "return-transport"].includes(String(m.classifiedWorkflowNodeId ?? m.classifiedRequirementId ?? "")))
-      .flatMap(([p]) => (p.split("/").pop() ?? "").match(/\d{4}-\d{2}-\d{2}/) ?? []),
-  ])].sort();
-  const subsidyDays = occurredDates.length ? Math.round((Date.parse(occurredDates[occurredDates.length - 1]) - Date.parse(occurredDates[0])) / 86_400_000) + 1 : 0;
-  const subsidyPerDay = /西藏|青海|新疆/.test(String(line.title ?? "")) ? 200 : 180;
-  // 差旅补贴只属差旅/会议票据集（华师财〔2024〕2号按出差天数包干）；日常票据（云服务/低耗等）无补贴。
+  // 标题可能只是本地项目名；只从本票据集真实存在的材料中提取航段，不猜地点。
+  const flightMaterials = Object.entries(metaDoc.metadata ?? {})
+    .filter(([p]) => p.startsWith(`${folder}/`) && existsSync(path.join(root, p)))
+    .map(([, metadata]) => metadata.flightSegments);
   const isTravelLine = /差旅|会议/.test(String(line.kind ?? ""));
-  const subsidy = isTravelLine ? subsidyDays * subsidyPerDay : 0;
-  // 摘要惯例（历史报销单核实，2026-09-01）：{姓名}{目的地}差旅，如「张三上海差旅」；目的地取标题首个纯中文段（去掉可能带上的年/月前缀）。
-  // 姓名由前端传入（用户信息设置的活动 profile），后端不落任何个人硬编码。
-  const destMatch = String(line.title ?? "").match(/[\u4e00-\u9fa5]{2,8}/);
-  const dest = destMatch ? destMatch[0].replace(/^[年月度]+/, "") : "";
-  // 分组递交（日常票据）：摘要带票据集组语义（如「张三日常票据·低值易耗设备」），与其它组区分，也避免撤旧查重互相误伤。
-  // 摘要惯例（旧系统历史报销单 17 笔实证，bx-conventions.json）：日常报销 = 组内费用科目去重拼接
-  // （「市内交通费」「市内交通费、材料费、图书费」）；差旅 = 「{姓名}{目的地}差旅」。
-  const SUBJECT_BY_TYPE: Record<string, string> = {
-    "local-ride-hailing": "市内交通费", "local-taxi": "市内交通费", "low-value-gear": "材料费",
-    "office-supplies": "办公用品", "books-materials": "图书费", "ai-subscription": "云服务费", "cloud-service": "云服务费",
-  };
-  const groupSubjects = lineExpenses
-    .filter((expense) => typeof expense.amountCny === "number" && (!group || groupExpenseTypeIds.has(String(expense.typeId ?? ""))))
-    .map((expense) => SUBJECT_BY_TYPE[String(expense.typeId ?? "")] || null)
-    .filter((s): s is string => Boolean(s));
-  const groupSummary = [...new Set(groupSubjects)].join("、");
-  const summary = group
-    ? (groupSummary || `${applicantName ?? ""}${group}`)
-    : applicantName && dest && isTravelLine ? `${applicantName}${dest}差旅`
-      : (groupSubjects.length ? [...new Set(groupSubjects)].join("、") : `${applicantName ?? ""}${String(line.title ?? "")}`);
-  // 出差时间段复用补贴天数口径（费用日期 ∪ 凭证文件名日期首末）；住宿晚数 = 天数 - 1。
-  const stay = subsidyDays > 1 ? `，住宿 ${subsidyDays - 1} 晚` : "";
-  const period = occurredDates.length ? `（${occurredDates[0]} 至 ${occurredDates[occurredDates.length - 1]}，共 ${subsidyDays} 天${stay}）` : "";
+  const railwayPaths = isTravelLine ? Object.entries(metaDoc.metadata ?? {})
+    .filter(([p, m]) => p.startsWith(`${folder}/`) && /\.pdf$/i.test(p) && existsSync(path.join(root, p)) && (!m.classifiedRequirementId || /transport|airfare/.test(String(m.classifiedRequirementId))))
+    .map(([p]) => p) : [];
+  const railwayResults = await mapSettledWithLimit(railwayPaths, 3, async (p) => {
+    if (workspaceRestricted && (!safeMaterialPath(root, encodeURIComponent(p)) || !await isWorkspaceMaterialPath(root, path.join(root, p)))) return null;
+    return railwayTravelSegment(await pdfText(path.join(root, p), root), homeCity, String(line.title ?? ""));
+  });
+  const railwayMaterials = railwayResults.flatMap((result) => result.status === "fulfilled" && result.value ? [result.value] : []);
+  const travelMaterials = [...flightMaterials, railwayMaterials.filter(Boolean)];
+  const destination = travelDestination(travelMaterials, homeCity);
+  const flightSchedules = flightMaterials.flatMap((value) => normalizeFlightSegments(value) ?? [])
+    .filter((leg) => leg.flightNumber && leg.travelDate && leg.departureTime && leg.arrivalTime);
+  const trip = travelPeriod(travelMaterials, homeCity, destination);
+  const subsidyDays = isTravelLine ? (trip?.days ?? 0) : 0;
+  const subsidyPerDay = /西藏|青海|新疆/.test(String(line.title ?? "")) ? 200 : 180;
+  const subsidy = subsidyDays * subsidyPerDay;
+  const amountKnown = !isTravelLine || trip !== null;
+  // 日常开单摘要由财务系统自动生成；这里提供可辨认的参考名称，不推测其实际摘要。
+  const title = String(line.title ?? "").trim();
+  const dailyReference = group && !title.includes(group) ? `${title}·${group}` : title;
+  const summary = isTravelLine
+    ? travelSubmitSummary(applicantName, destination, group)
+    : dailyReference || group || "日常报销";
+  // 住宿晚数不能由出行天数推断。
+  const period = isTravelLine && trip ? `（${trip.start} 至 ${trip.end}，共 ${trip.days} 天）` : "";
   const composition = parts.length ? `材料含：${parts.join("、")}。` : "";
   // 附件合并判定（2026-10-16 财务上限，用户定案）：「是否合并」用变量表达单一事实源，
   // 补充说明 stats 与 formFields 预览一律读变量——不在文案处重复内联判断。
@@ -669,11 +675,9 @@ async function buildSubmitPlan(root: string, lineId: string, applicantName: stri
   const splitRequired = overLimit && invoicePaths.length + 1 > FINANCE_ATTACHMENT_LIMIT;
   const willMergeAttachments = overLimit && !splitRequired;
   const stats = `共发票 ${invoicePaths.length} 份、附件 ${willMergeAttachments ? `1 份（${attachmentPaths.length} 份材料合并 PDF）` : `${attachmentPaths.length} 份`}。`;
-  const attachmentDesc = notice
-    ? `本人为参加${organizer}${activity ? `「${activity}」` : ""}会议赴${dest}出差${period}。${composition}${stats}`
-    : occurredDates.length && (has("hotel-invoice") || materials.some((mat) => mat.node === "transport-invoice"))
-      ? `本人赴${dest}出差${period}。${composition}${stats}`
-      : `本人课题日常支出报销材料。${composition}${stats}`;
+  const attachmentDesc = isTravelLine
+    ? `${travelSubmitDescription(destination, period, notice ? { organizer, activity } : undefined)}${composition}${stats}`
+    : `本人课题日常支出报销材料。${composition}${stats}`;
   return {
     lineId,
     title: String(line.title ?? ""),
@@ -687,7 +691,7 @@ async function buildSubmitPlan(root: string, lineId: string, applicantName: stri
     invoicePaths,
     attachmentPaths,
     summary,
-    payRemark: String(line.title ?? "").replace(/^\d{4}\s*/, "").slice(0, 12),
+    payRemark: isTravelLine ? (destination ? `${destination}差旅` : "") : String(line.title ?? "").replace(/^\d{4}\s*/, "").slice(0, 12),
     campus: planCampus,
     approver: planApprover,
     projectId: String(line.projectId ?? ""),
@@ -700,17 +704,19 @@ async function buildSubmitPlan(root: string, lineId: string, applicantName: stri
     subsidyDays,
     subsidyPerDay,
     subsidy,
-    expectedAmount: (expensesTotal + subsidy).toFixed(2),
+    expectedAmount: amountKnown ? (expensesTotal + subsidy).toFixed(2) : "",
+    tripPeriodKnown: amountKnown,
+    flightSchedules,
     // 财务系统填写预览：与 e2e 实际写入项一一对应，递交前肉眼核对；空值由前端标红。
     formFields: [
-      { label: "摘要", value: summary },
+      { label: isTravelLine ? "摘要" : "参考摘要（财务系统自动生成）", value: summary },
       { label: "申请人（报销人/乘坐人）", value: applicantName },
       { label: "工号", value: employeeNo },
       { label: "投递校区", value: planCampus },
       { label: "协同审批人", value: planApprover },
       { label: "报销项目", value: String(line.projectId ?? "") || "（单据默认项目）" },
-      { label: "支付金额", value: `转卡 ${(expensesTotal + subsidy).toFixed(2)}（票面 ${expensesTotal.toFixed(2)} + 补贴 ${subsidy.toFixed(2)}）` },
-      { label: "支付附言", value: String(line.title ?? "").replace(/^\d{4}\s*/, "").slice(0, 12) || summary },
+      { label: "支付金额", value: amountKnown ? `转卡 ${(expensesTotal + subsidy).toFixed(2)}（票面 ${expensesTotal.toFixed(2)} + 补贴 ${subsidy.toFixed(2)}）` : "行程日期不完整，待财务系统计算并人工核对" },
+      { label: "支付附言", value: isTravelLine ? (destination ? `${destination}差旅` : "（请填写目的地）") : String(line.title ?? "").replace(/^\d{4}\s*/, "").slice(0, 12) || summary },
       { label: "发票 / 附件", value: `${invoicePaths.length} 份 / ${willMergeAttachments ? `1 份（${attachmentPaths.length} 份合并 PDF，财务上限 ${FINANCE_ATTACHMENT_LIMIT}）` : `${attachmentPaths.length} 份`}` },
       // 拆单警示（2026-10-16 用户定案：附件可合并、发票不能——发票+1 仍超限 = 合并救不了，必须拆单）
       ...(splitRequired ? [{ label: "⚠ 必须拆单", value: `发票 ${invoicePaths.length} 份 + 合并附件 1 份 = ${invoicePaths.length + 1} 仍超财务上限 ${FINANCE_ATTACHMENT_LIMIT}，请拆成多张报销单递交` }] : []),
@@ -733,6 +739,7 @@ type OnlineJob = {
   child?: ReturnType<typeof spawn>;
   stopRequested?: boolean;
   autoSubmitted?: boolean;
+  needsLiveDraftCheck?: boolean;
   group?: string;
   projectCode?: string;
 };
@@ -760,7 +767,7 @@ const ELAB_OFFICE_SUPPLIES_EXCLUDE = ["台灯", "打印复印纸", "照片纸", 
 
 type ElabHcPlan = {
   lineId: string; title: string; jfly: string; jflyProject: string;
-  bills: Array<{ name: string; dj: string; sl: string; fph: string; invoiceFile: string; fphSource: string; bz: string }>;
+  bills: Array<{ name: string; dj: string; sl: string; fph: string; invoiceFile: string; fphSource: string; bz: string; paymentBasis: string }>;
   attachments: string[]; expenseIds: string[]; total: number; warnings: string[];
 };
 
@@ -778,6 +785,7 @@ async function buildElabHcPlan(root: string, lineId: string, expenseIdsFilter?: 
     expenses?: Array<Record<string, unknown>>;
     evidence?: Array<Record<string, unknown>>;
     links?: Array<Record<string, unknown>>;
+    exchangeRates?: Array<{ currency: string; cnyRate: number; effectiveDate?: string; updatedAt?: string; source?: string }>;
   } | null;
   const linesDoc = JSON.parse(await fs.readFile(path.join(root, "data", "receipt-lines.json"), "utf8").catch(() => "{}")) as { lines?: Array<Record<string, unknown>> };
   const line = (linesDoc.lines ?? []).find((entry) => entry.id === lineId) as Record<string, unknown> | undefined;
@@ -795,14 +803,9 @@ async function buildElabHcPlan(root: string, lineId: string, expenseIdsFilter?: 
   const budget = JSON.parse(await fs.readFile(path.join(root, "data", "budgets", `${jfly}.json`), "utf8").catch(() => "{}")) as { projectName?: string };
 
   // 待覆盖费用：本集低值设备费用，防御性去重（同 setId+typeId+金额合一）
-  const seen = new Set<string>();
   const expenses = (model?.expenses ?? []).filter((expense) => {
     if (expense.setId !== lineId || expense.typeId !== "low-value-gear") return false;
-    if (expenseIdsFilter?.length && !expenseIdsFilter.includes(String(expense.id))) return false;
-    const key = `${expense.setId}|${expense.typeId}|${expense.amountCny}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
+    return !expenseIdsFilter?.length || expenseIdsFilter.includes(String(expense.id));
   });
   if (!expenses.length) throw new Error("该票据集没有低值易耗设备费用，无需 HC 前置单");
 
@@ -815,13 +818,10 @@ async function buildElabHcPlan(root: string, lineId: string, expenseIdsFilter?: 
   const expenseIds: string[] = [];
   for (const expense of expenses) {
     const amount = Number(expense.amountCny ?? 0);
-    total += amount;
-    if (typeof expense.id === "string") expenseIds.push(expense.id);
-    const invoice = invoices.find((evidence) => {
-      if (usedInvoice.has(String(evidence.id))) return false;
-      const evAmount = Number((evidence.extracted as Record<string, unknown> | undefined)?.amount ?? NaN);
-      return Math.abs(evAmount - amount) < 0.02;
-    });
+    const primaryIds = new Set((model?.links ?? []).filter((link) => link.expenseId === expense.id && link.role === "primary").map((link) => String(link.evidenceId)));
+    const linked = invoices.filter((evidence) => primaryIds.has(String(evidence.id)) && !usedInvoice.has(String(evidence.id)));
+    const byAmount = invoices.filter((evidence) => !usedInvoice.has(String(evidence.id)) && Math.abs(Number((evidence.extracted as Record<string, unknown> | undefined)?.amount ?? NaN) - amount) < 0.02);
+    const invoice = linked.length === 1 ? linked[0] : linked.length === 0 && byAmount.length === 1 ? byAmount[0] : undefined;
     if (!invoice) {
       warnings.push(`费用 CNY ${amount.toFixed(2)} 未找到金额匹配的发票材料，已跳过`);
       continue;
@@ -846,7 +846,16 @@ async function buildElabHcPlan(root: string, lineId: string, expenseIdsFilter?: 
       fphSource = meta[name_]?.source ?? "";
     }
     if (!fph) warnings.push(`发票 ${name_} 未能提取发票号——需双源人工确认后才能填报`);
-    bills.push({ name: `${category}*${goods}`, dj: amount.toFixed(2), sl: "1", fph, invoiceFile: rel, fphSource, bz: ELAB_PURCHASE_REASON });
+    let quantity: number | undefined;
+    if (/\.pdf$/i.test(rel)) {
+      try { quantity = invoiceQuantity(await pdfText(path.join(root, rel), root)); } catch { /* 需要人工核实 */ }
+    }
+    const paid = elabPayment(expense, model?.evidence ?? [], model?.links ?? [], model?.exchangeRates ?? []);
+    const unit = quantity ? elabUnitPrice(paid.amountCny, quantity) : undefined;
+    if (!quantity || !unit) warnings.push(`发票 ${name_} 的数量或单价无法可靠确定，请核对后填写`);
+    bills.push({ name: `${category}*${goods}`, dj: unit ?? "", sl: quantity ? String(quantity) : "", fph, invoiceFile: rel, fphSource, paymentBasis: paid.note, bz: [ELAB_PURCHASE_REASON, paid.note].filter(Boolean).join("；") });
+    total += paid.amountCny;
+    if (typeof expense.id === "string") expenseIds.push(expense.id);
   }
   if (!bills.length) throw new Error("没有可填报的明细（费用均无匹配发票）");
   return {
@@ -862,6 +871,8 @@ async function buildElabCsfPlan(root: string, lineId: string, expenseIdsFilter?:
   const model = (await readFormalModel(root)) as {
     expenses?: Array<Record<string, unknown>>;
     evidence?: Array<Record<string, unknown>>;
+    links?: Array<Record<string, unknown>>;
+    exchangeRates?: Array<{ currency: string; cnyRate: number; effectiveDate?: string; updatedAt?: string; source?: string }>;
   } | null;
   const linesDoc = JSON.parse(await fs.readFile(path.join(root, "data", "receipt-lines.json"), "utf8").catch(() => "{}")) as { lines?: Array<Record<string, unknown>> };
   const line = (linesDoc.lines ?? []).find((entry) => entry.id === lineId) as Record<string, unknown> | undefined;
@@ -888,11 +899,11 @@ async function buildElabCsfPlan(root: string, lineId: string, expenseIdsFilter?:
 
   const warnings: string[] = [];
   const bills = expenses.map((expense) => {
-    const amountCny = Number(expense.amountCny ?? 0);
-    const merchant = String(expense.merchant ?? "").replace(/(股份)?有限公司$/, "");
+    const paid = elabPayment(expense, model?.evidence ?? [], model?.links ?? [], model?.exchangeRates ?? []);
+    const amountCny = paid.amountCny;
+    const merchant = elabServiceName(expense, model?.evidence ?? [], model?.links ?? []);
     const occurredAt = String(expense.occurredAt ?? "").slice(0, 7);
-    const currency = String(expense.currency ?? "CNY");
-    const currencyPart = currency !== "CNY" ? `（${currency}${Number(expense.amount ?? 0).toFixed(0)} 汇率折算）` : "";
+    const currencyPart = paid.note ? `（${paid.note}）` : "";
     return {
       name: "软件服务费",
       dj: amountCny.toFixed(2),
@@ -901,6 +912,13 @@ async function buildElabCsfPlan(root: string, lineId: string, expenseIdsFilter?:
       bz: `${merchant} 软件服务费 ${occurredAt}${currencyPart}`.trim(),
       invoiceFile: "",
       merchant,
+      paymentBasis: paid.note,
+      expenseId: String(expense.id),
+      paidCurrency: paid.currency,
+      paidAmount: paid.amount,
+      rateDate: paid.rateDate,
+      rateValue: paid.rateValue,
+      occurredAt: String(expense.occurredAt ?? "").slice(0, 7),
     };
   });
   const total = Number(bills.reduce((sum, bill) => sum + Number(bill.dj), 0).toFixed(2));
@@ -934,19 +952,23 @@ type ElabHcJob = {
   state: "running" | "draft_saved" | "submitted" | "failed" | "stopped";
   submitted?: boolean;
   lineId: string; step: string; log: string[]; startedAt: number;
-  billNo: string; error?: string; child?: ReturnType<typeof spawn>; stopRequested?: boolean;
+  billNo: string; error?: string; elabBills?: Array<Record<string, unknown>>; child?: ReturnType<typeof spawn>; stopRequested?: boolean;
 };
-async function registerElabBill(root: string, lineId: string, billNo: string, expenseIds: string[], amountCny: number, status: "draft" | "submitted" = "draft", system: "zcgl" | "wxzc" = "zcgl", trace = serverTrace) {
+async function registerElabBill(root: string, lineId: string, billNo: string, expenseIds: string[], amountCny: number, status: "draft" | "submitted" = "draft", system: "zcgl" | "wxzc" = "zcgl", trace = serverTrace, detailSnapshot?: unknown[]) {
   // 前端读的是 ExpenseLine.elabBills（receipt-lines.json），不是 model.sets——回填必须写到前端数据源。
   const file = path.join(root, "data", "receipt-lines.json");
   const doc = JSON.parse(await fs.readFile(file, "utf8").catch(() => "{}")) as { lines?: Array<Record<string, unknown>> };
   const line = (doc.lines ?? []).find((entry) => entry.id === lineId);
   if (!line) throw new Error(`line 不存在: ${lineId}`);
   const bills = Array.isArray(line.elabBills) ? (line.elabBills as Array<Record<string, unknown>>) : [];
-  if (bills.some((entry) => entry.billNo === billNo)) return;
+  const existingBill = bills.find((entry) => entry.billNo === billNo);
+  if (existingBill) {
+    if (detailSnapshot?.length && !existingBill.detailSnapshot) { existingBill.detailSnapshot = detailSnapshot; await atomicWriteJson(file, doc); }
+    return;
+  }
   bills.push({
     id: `elab-${Date.now()}`, system, billNo, status,
-    expenseIds, amountCny, registeredVia: "auto", createdAt: new Date().toISOString(),
+    expenseIds, amountCny, ...(detailSnapshot?.length ? { detailSnapshot } : {}), registeredVia: "auto", createdAt: new Date().toISOString(),
   });
   line.elabBills = bills;
   await atomicWriteJson(file, doc);
@@ -1006,6 +1028,8 @@ async function syncElabStatus(root: string, lineId: string, system: "zcgl" | "wx
   const model = (await readFormalModel(root)) as { expenses?: Array<Record<string, unknown>> } | null;
   const bills = Array.isArray(line.elabBills) ? (line.elabBills as Array<Record<string, unknown>>) : [];
   const updated: Array<{ billNo: string; status: string }> = [];
+  const printErrors: Array<{ billNo: string; message: string }> = [];
+  const printedBills: string[] = [];
   // ① 状态更新：本地已有单据对齐 elab 真实状态
   for (const bill of [...bills]) {
     const no = String(bill.billNo ?? "");
@@ -1059,32 +1083,41 @@ async function syncElabStatus(root: string, lineId: string, system: "zcgl" | "wx
             const existing = (await fs.readdir(folderAbs)).filter((name) => name.includes(`elab_${no}_${printKind}`));
             // 已打印 PDF 的金额与登记实况不符（单据后经修改）→ 删旧重打
             const stale = existing.filter((name) => !name.includes(`CNY${expectedAmount}`));
-            for (const name of stale) await fs.rm(path.join(folderAbs, name)).catch(() => undefined);
-            if (!existing.length || stale.length) {
+            let printedRel = existing.find((name) => !stale.includes(name)) ? path.join(folder, existing.find((name) => !stale.includes(name))!) : "";
+            if (!printedRel) {
               const amountPart = bill.amountCny != null ? expectedAmount : "";
-              const printProc = startSchoolScript(root, "tools/print_elab_bill.py", ["--wid", rawWid, "--billno", no, "--folder", folder, "--amount", amountPart, "--system", billSystem], false, workspace);
-              printProc.stdout.on("data", (chunk: Buffer) => {
-                const text = chunk.toString().trim();
-                if (text.startsWith("OK:")) {
-                  trace({ level: "info", scope: "elab-hc", event: "bill-printed", detail: `${lineId} <- ${no} 报账单已打印入集`, task: "elab前置单" });
-                  // 打印的报账单写入归类 meta（否则 record 无 classified，行内不显示、重建还会丢 workflowNodeId）
-                  const printedRel = text.slice(4).trim();
-                  void (async () => {
-                    try {
-                      await withReceiptMetaWrite(async () => {
-                        const metaPath = path.join(root, "data", "receipt-meta.json");
-                        const metaDoc = JSON.parse(await fs.readFile(metaPath, "utf8").catch(() => "{}")) as { metadata?: Record<string, Record<string, unknown>> };
-                        metaDoc.metadata = metaDoc.metadata ?? {};
-                        metaDoc.metadata[printedRel] = { ...(metaDoc.metadata[printedRel] ?? {}), classifiedRequirementId: metaNode, classifiedWorkflowNodeId: metaNode };
-                        await atomicWriteJson(metaPath, metaDoc);
-                      });
-                    } catch { /* meta 写入失败不影响打印 */ }
-                  })();
-                }
+              printedRel = await new Promise<string>((resolve, reject) => {
+                const proc = startSchoolScript(root, "tools/print_elab_bill.py", ["--wid", rawWid, "--billno", no, "--folder", folder, "--amount", amountPart, "--system", billSystem], false, workspace);
+                let stdout = "";
+                let stderr = "";
+                proc.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
+                proc.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+                proc.on("error", reject);
+                proc.on("close", (code) => {
+                  const output = stdout.split(/\r?\n/).find((entry) => entry.startsWith("OK:"));
+                  if (code === 0 && output) resolve(output.slice(3).trim());
+                  else reject(new Error(`报账单下载失败：${stderr.trim().slice(-200) || `退出码 ${code}`}`));
+                });
               });
+              trace({ level: "info", scope: "elab-hc", event: "bill-printed", detail: `${lineId} <- ${no} 报账单已打印入集`, task: "elab前置单" });
             }
+            for (const name of stale) await fs.rm(path.join(folderAbs, name)).catch(() => undefined);
+            await withReceiptMetaWrite(async () => {
+              const metaPath = path.join(root, "data", "receipt-meta.json");
+              const metaDoc = JSON.parse(await fs.readFile(metaPath, "utf8").catch(() => "{}")) as { metadata?: Record<string, Record<string, unknown>> };
+              metaDoc.metadata = metaDoc.metadata ?? {};
+              metaDoc.metadata[printedRel] = { ...(metaDoc.metadata[printedRel] ?? {}), classifiedRequirementId: metaNode, classifiedWorkflowNodeId: metaNode };
+              await atomicWriteJson(metaPath, metaDoc);
+            });
+            printedBills.push(no);
+          } else {
+            printErrors.push({ billNo: no, message: "票据集目录不存在" });
           }
-        } catch { /* 打印失败不影响同步 */ }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          printErrors.push({ billNo: no, message });
+          trace({ level: "warn", scope: "elab-hc", event: "bill-print-failed", detail: `${no}: ${message}`, task: "elab前置单" });
+        }
       }
     }
   }
@@ -1114,7 +1147,7 @@ async function syncElabStatus(root: string, lineId: string, system: "zcgl" | "wx
   }
   if (updated.length) await atomicWriteJson(file, doc);
   trace({ level: "info", scope: "elab-hc", event: "status-synced", detail: `${lineId}: ${updated.map((u) => `${u.billNo}→${u.status}`).join(", ") || "无变化"}`, task: "elab前置单" });
-  return { updated, elabBills: bills, statusMap };
+  return { updated, elabBills: bills, statusMap, printErrors, printedBills };
 }
 
 function startElabHcJob(root: string, job: ElabHcJob, jobId: string, config: Record<string, unknown>, workspace?: SchoolWorkspace, trace = serverTrace, span?: LocalSpan) {
@@ -1143,27 +1176,50 @@ function startElabHcJob(root: string, job: ElabHcJob, jobId: string, config: Rec
     child.stderr.on("data", (chunk: Buffer) => {
       job.log.push(`stderr: ${chunk.toString().slice(0, 300)}`);
     });
-    void child.on("close", AsyncLocalStorage.bind((code: number | null) => {
+    void child.on("close", AsyncLocalStorage.bind(async (code: number | null) => {
+      let finalState: ElabHcJob["state"];
       if (job.stopRequested) {
-        job.state = "stopped";
+        finalState = "stopped";
         job.error = "已人工停止。elab 可能残留草稿单，请在 elab 列表页核对。";
       } else if (code !== 0) {
-        job.state = "failed";
+        finalState = "failed";
         job.error = job.log.filter((entry) => entry.includes("FAIL") || entry.startsWith("stderr:")).slice(-1)[0] ?? `退出码 ${code}`;
       } else if (job.billNo && job.submitted) {
-        job.state = "submitted";
+        finalState = "submitted";
       } else {
-        job.state = job.billNo ? "draft_saved" : "failed";
+        finalState = job.billNo ? "draft_saved" : "failed";
         if (!job.billNo) job.error = "流程结束但未捕获 BZDBH 单号";
       }
-      trace({ level: job.state === "failed" ? "error" : job.state === "stopped" ? "warn" : "info", scope: "elab-hc", event: job.state, detail: job.billNo ? `草稿单号 ${job.billNo}` : job.error ?? "", durationMs: Date.now() - job.startedAt, exitCode: code ?? undefined, task: "elab前置单" });
-      if (job.billNo && job.lineId) {
-        const config_ = config as { bills?: Array<{ dj?: string; zj?: string; sl?: string }>; expenseIds?: string[] };
-        const amount = (config_.bills ?? []).reduce((sum, bill) => sum + Number(bill.dj ?? bill.zj ?? 0) * Number(bill.sl ?? 1), 0);
-        void registerElabBill(root, job.lineId, job.billNo, config_.expenseIds ?? [], Number(amount.toFixed(2)), job.submitted ? "submitted" : "draft", "zcgl", trace)
-          .catch((error) => trace({ level: "error", scope: "elab-hc", event: "bill-registration-failed", detail: String(error).slice(0, 120), task: "elab前置单" }));
+      try {
+        if (job.billNo && job.lineId) {
+          const config_ = config as { bills?: Array<{ dj?: string; zj?: string; sl?: string }>; expenseIds?: string[] };
+          const amount = (config_.bills ?? []).reduce((sum, bill) => sum + Number(bill.dj ?? bill.zj ?? 0) * Number(bill.sl ?? 1), 0);
+          await registerElabBill(root, job.lineId, job.billNo, config_.expenseIds ?? [], Number(amount.toFixed(2)), job.submitted ? "submitted" : "draft", "zcgl", trace);
+          if (finalState === "submitted") {
+            job.step = "核对审核状态并下载报账单";
+            job.log.push("[elab-hc] 正在核对审核状态；审核通过后自动下载报账单 …");
+            try {
+              const result = await syncElabStatus(root, job.lineId, "zcgl", workspace, trace);
+              job.elabBills = result.elabBills;
+              const current = result.elabBills.find((bill) => bill.billNo === job.billNo);
+              const failure = result.printErrors.find((entry) => entry.billNo === job.billNo);
+              if (failure) job.log.push(`[elab-hc] 报账单下载失败，请同步状态重试：${failure.message}`);
+              else if (current?.status === "approved" && result.printedBills.includes(job.billNo)) job.log.push("[elab-hc] 已审核通过，报账单已下载或已存在");
+              else if (current?.status === "approved") job.log.push("[elab-hc] 已审核通过，但未能确认报账单文件，请同步状态重试");
+              else job.log.push("[elab-hc] 尚未全部审核通过，将在后续状态同步时下载报账单");
+            } catch (error) {
+              job.log.push(`[elab-hc] 状态同步失败，请稍后重试：${error instanceof Error ? error.message : String(error)}`);
+              trace({ level: "warn", scope: "elab-hc", event: "auto-sync-failed", detail: String(error).slice(0, 160), task: "elab前置单" });
+            }
+          }
+        }
+      } catch (error) {
+        job.log.push(`[elab-hc] 本地登记失败：${error instanceof Error ? error.message : String(error)}`);
+        trace({ level: "error", scope: "elab-hc", event: "bill-registration-failed", detail: String(error).slice(0, 120), task: "elab前置单" });
       }
-      span?.end(job.state === "failed");
+      job.state = finalState;
+      trace({ level: finalState === "failed" ? "error" : finalState === "stopped" ? "warn" : "info", scope: "elab-hc", event: finalState, detail: job.billNo ? `单号 ${job.billNo}` : job.error ?? "", durationMs: Date.now() - job.startedAt, exitCode: code ?? undefined, task: "elab前置单" });
+      span?.end(finalState === "failed");
     }));
   })().catch((error) => { job.state = "failed"; job.error = error instanceof Error ? error.message : "无法启动任务"; trace({ level: "error", scope: "elab-hc", event: "failed", durationMs: Date.now() - job.startedAt }); span?.end(true); });
 }
@@ -1211,9 +1267,9 @@ function startElabCsfJob(root: string, job: ElabHcJob, jobId: string, config: Re
       }
       trace({ level: job.state === "failed" ? "error" : job.state === "stopped" ? "warn" : "info", scope: "elab-csf", event: job.state, detail: job.billNo ? (job.submitted ? `已提交 ${job.billNo}` : `草稿单号 ${job.billNo}`) : job.error ?? "", durationMs: Date.now() - job.startedAt, exitCode: code ?? undefined, task: "elab前置单" });
       if (job.billNo && job.lineId) {
-        const config_ = config as { bills?: Array<{ dj?: string; zj?: string; sl?: string }>; expenseIds?: string[] };
+        const config_ = config as { bills?: Array<{ dj?: string; zj?: string; sl?: string }>; expenseIds?: string[]; detailSnapshot?: unknown[] };
         const amount = (config_.bills ?? []).reduce((sum, bill) => sum + Number(bill.dj ?? bill.zj ?? 0) * Number(bill.sl ?? 1), 0);
-        void registerElabBill(root, job.lineId, job.billNo, config_.expenseIds ?? [], Number(amount.toFixed(2)), job.submitted ? "submitted" : "draft", "wxzc", trace)
+        void registerElabBill(root, job.lineId, job.billNo, config_.expenseIds ?? [], Number(amount.toFixed(2)), job.submitted ? "submitted" : "draft", "wxzc", trace, config_.detailSnapshot)
           .catch((error) => trace({ level: "error", scope: "elab-csf", event: "bill-registration-failed", detail: String(error).slice(0, 120), task: "elab前置单" }));
       }
       span?.end(job.state === "failed");
@@ -1299,7 +1355,14 @@ function startE2eJob(root: string, job: OnlineJob, jobId: string, config: Record
         if (text.trim()) job.log.push(text.slice(0, 300));
         const evidenceDir = text.match(/##EVIDENCE##(.+)/);
         if (evidenceDir) job.evidence = evidenceDir[1].trim();
-        if (text.includes("##SUBMITTED##")) job.autoSubmitted = true;
+        if (text.includes("##SUBMITTED##")) {
+          job.autoSubmitted = true;
+          // 成功标记仅在财务系统状态回读通过后发出；浏览器收尾卡住时终止本地子进程。
+          const timer = setTimeout(() => {
+            if (job.child === child && child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+          }, 15000);
+          timer.unref();
+        }
         if (text.includes("##BILL##")) job.billNo = text.split("##BILL##")[1].trim().slice(0, 12);
         const step = text.match(/#(\d+) (.+?) ->/);
         if (step) {
@@ -1312,20 +1375,31 @@ function startE2eJob(root: string, job: OnlineJob, jobId: string, config: Record
       job.log.push(`stderr: ${chunk.toString().slice(0, 300)}`);
     });
     void child.on("close", AsyncLocalStorage.bind((code: number | null) => {
+      if (job.child !== child) return;
+      // 草稿已由状态接口根据完成证据确认后，旧进程退出不能覆盖后续确认/撤回任务。
+      if (job.mode === "full" && job.state !== "running" && !job.stopRequested) return;
       const billLine = job.log.find((entry) => /单号/.test(entry));
       const billMatch = billLine?.match(/(\d{7})/);
       if (billMatch) job.billNo = billMatch[1];
-      if (job.stopRequested) {
+      if (job.mode === "full" && job.autoSubmitted && job.billNo) {
+        job.state = "submitted";
+      } else if (job.stopRequested) {
         job.state = "stopped";
         job.error = `已人工停止（${job.step || "中断于未知步骤"}）。财务系统可能残留草稿或发票占用：重新线上递交会按摘要自动撤旧，或用「撤回递交」清理。`;
       } else if (code !== 0) {
         job.state = "failed";
         job.error = `${job.log.filter((entry) => entry.includes("FAIL") || entry.startsWith("stderr:")).slice(-1)[0] ?? `退出码 ${code}`}${job.evidence ? `〔证据包 ${job.evidence.replace(root + "/", "")}〕` : ""}`;
       } else if (job.mode === "full") {
-        job.state = job.billNo ? (job.autoSubmitted ? "submitted" : "awaiting") : "failed";
-        if (!job.billNo) job.error = job.log.filter((entry) => entry.includes("FAIL")).slice(-1)[0] ?? "开单流程结束但未捕获草稿单号";
+        if (config.autoSubmit === true && !job.autoSubmitted) {
+          job.state = "failed";
+          job.error = `自动提交未确认成功${job.billNo ? `，草稿单号 ${job.billNo}` : ""}；请先在财务系统核对状态，避免重复提交`;
+        } else {
+          job.state = job.billNo ? "awaiting" : "failed";
+          if (!job.billNo) job.error = job.log.filter((entry) => entry.includes("FAIL")).slice(-1)[0] ?? "开单流程结束但未捕获草稿单号";
+        }
       } else if (job.mode === "submit") {
-        job.state = "submitted";
+        job.state = job.autoSubmitted ? "submitted" : "failed";
+        if (!job.autoSubmitted) job.error = `提交结果未确认${job.billNo ? `，单号 ${job.billNo}` : ""}，请先在财务系统核对状态`;
       } else {
         job.state = "withdrawn";
       }
@@ -1348,19 +1422,32 @@ function startE2eJob(root: string, job: OnlineJob, jobId: string, config: Record
 async function ensureDraftCheck(root: string, draftChecks: Map<string, { state: "running" | "clean" | "matched" | "error"; checkedAt: number; match?: { billNo: string; text: string; amountMatch: boolean | null }; error?: string }>, lineId: string, summary: string, expectedAmount: string, workspace?: SchoolWorkspace) {
   const cached = draftChecks.get(lineId);
   if (cached && (cached.state === "running" || Date.now() - cached.checkedAt < 5 * 60_000)) return;
-  draftChecks.set(lineId, { state: "running", checkedAt: Date.now() });
-  const job: OnlineJob = { state: "running", mode: "full", step: "", log: [], startedAt: Date.now() };
+  const startedAt = Date.now();
+  draftChecks.set(lineId, { state: "running", checkedAt: startedAt });
+  const job: OnlineJob = { state: "running", mode: "full", step: "", log: [], startedAt };
   const jobId = `drafts-${randomUUID()}`;
   const configPath = path.join(root, "data", "autobx_logs", `online_${jobId}.json`);
   await fs.mkdir(path.dirname(configPath), { recursive: true });
   await fs.writeFile(configPath, JSON.stringify({ listDrafts: true, invoicePaths: [], attachmentPaths: [] }, null, 2));
   const child = startSchoolScript(root, "tools/auto_bx_e2e_full.py", ["--config", configPath], false, workspace);
+  const timeout = setTimeout(() => {
+    const current = draftChecks.get(lineId);
+    if (current?.state === "running" && current.checkedAt === job.startedAt) {
+      draftChecks.set(lineId, { state: "error", checkedAt: Date.now(), error: "财务草稿列表查询超时，请稍后重试" });
+    }
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+  }, 120_000);
+  timeout.unref();
   let buffer = "";
   child.stdout.on("data", (chunk: Buffer) => {
     buffer += chunk.toString();
     const lines = buffer.split("\n");
     buffer = lines.pop() ?? "";
     for (const text of lines) {
+      if (text.startsWith("##DRAFT_ERROR##")) {
+        draftChecks.set(lineId, { state: "error", checkedAt: Date.now(), error: text.slice("##DRAFT_ERROR##".length) || "无法读取草稿列表" });
+        continue;
+      }
       const draftsLine = text.match(/##DRAFTS##(\[.*\])/);
       if (!draftsLine) continue;
       try {
@@ -1379,6 +1466,7 @@ async function ensureDraftCheck(root: string, draftChecks: Map<string, { state: 
     }
   });
   void child.on("close", (code) => {
+    clearTimeout(timeout);
     const current = draftChecks.get(lineId);
     if (current?.state === "running") draftChecks.set(lineId, { state: code === 0 ? "clean" : "error", checkedAt: Date.now(), error: code === 0 ? undefined : `草稿箱检查退出码 ${code}` });
   });
@@ -1404,6 +1492,7 @@ function preserveArchiveState(root: string, incoming: Record<string, unknown>, s
   incoming.status = saved.status;
   incoming.folder = saved.folder;
   incoming.archivedAt = savedArchive ? saved.archivedAt : undefined;
+  incoming.archivedFromStatus = savedArchive ? saved.archivedFromStatus : undefined;
 }
 
 async function syncArchivedLineSnapshot(root: string, snapshot: FormalModelState["sets"][number]) {
@@ -1655,7 +1744,6 @@ async function buildSelectionZip(root: string, requestPaths: string[]): Promise<
   const zipPath = `${stagingRoot}.zip`;
   try {
     const used = new Map<string, number>();
-    let count = 0;
     const missing: string[] = [];
     for (const requestPath of requestPaths) {
       const materialPath = safeMaterialPath(root, requestPath);
@@ -1665,9 +1753,8 @@ async function buildSelectionZip(root: string, requestPaths: string[]): Promise<
       used.set(base, seen);
       const staged = seen === 1 ? base : `${seen - 1}_${base}`;
       await fs.copyFile(materialPath, path.join(stagingRoot, staged));
-      count += 1;
     }
-    if (!count) throw new Error(`选中的材料都不存在（可能已改名）：${missing.join("、")}——请先「重新对齐」再下载`);
+    if (missing.length) throw new Error(`以下选中的材料不存在或引用已失效：${missing.join("、")}。请重新关联材料后再下载，以免压缩包缺件`);
     // 用 python zipfile 而非 macOS zip 命令：后者不写 UTF-8 文件名标志，中文文件名在 Windows 解压会乱码（财务收到的 zip 必须跨平台可读）
     const pyScript = "import sys, zipfile, os\nwith zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:\n    for name in sorted(os.listdir(sys.argv[2])):\n        z.write(os.path.join(sys.argv[2], name), name)\n";
     await runSchoolPython(root, ["-c", pyScript, zipPath, stagingRoot], 60_000);
@@ -2673,8 +2760,9 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
   const trafficNoteJobs = new Map<string, { state: "running" | "completed" | "failed"; error?: string }>();
   const budgetsJobs = new Map<string, { state: "running" | "completed" | "failed"; error?: string; log?: string }>();
   /** DF 工资抓取任务（tools/fetch_salary.py 增量爬取，JSON 行进度进 log）。 */
-  const dfJobs = new Map<string, { state: "running" | "completed" | "failed"; error?: string; log?: string }>();
-    const classificationJobs = new Map<string, { state: "running" | "completed" | "failed"; error?: string; assignments?: ClassificationAssignment[] }>();
+  const dfJobs = new Map<string, { state: "running" | "completed" | "failed"; error?: string; log?: string; progress: Record<string, string> }>();
+  let dfStarting = false;
+    const classificationJobs = new Map<string, { state: "running" | "completed" | "failed"; error?: string; assignments?: ClassificationAssignment[]; failedCount?: number; skippedCount?: number }>();
 
   /** 线上递交任务：后台 e2e 开单（保存草稿，不提交）；log 尾部随状态端点返回。 */
   const onlineSubmitJobs = new Map<string, OnlineJob>();
@@ -2684,6 +2772,8 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
   let workspaceElabSyncTimer: ReturnType<typeof setInterval> | undefined;
   let elabSyncRunning = false;
   let laborAutoRunning = false;
+  let clientLogWindow = 0;
+  let clientLogCount = 0;
   let legacyTimersStopped = false;
 
   const validateNoteRequest = async (body: { profileId?: string; folder?: string; backend?: string }) => {
@@ -2820,6 +2910,27 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
       return;
     }
 
+    if (request.method === "POST" && pathname === "/api/client-log") {
+      if (request.headers["sec-fetch-site"] === "cross-site" || (request.headers.origin && request.headers.origin !== `http://${request.headers.host}`)) { sendJson(response, 403, { error: "无权提交日志" }); return; }
+      if (!request.headers["content-type"]?.startsWith("application/json")) { sendJson(response, 415, { error: "无效的日志格式" }); return; }
+      const now = Date.now();
+      if (now - clientLogWindow >= 60_000) { clientLogWindow = now; clientLogCount = 0; }
+      if (clientLogCount++ >= 30) { sendJson(response, 429, { error: "日志过于频繁" }); return; }
+      let raw = "";
+      let tooLarge = false;
+      for await (const chunk of request) {
+        if (raw.length + chunk.length > 512) tooLarge = true;
+        else if (!tooLarge) raw += chunk.toString();
+      }
+      if (tooLarge) { sendJson(response, 413, { error: "日志事件过大" }); return; }
+      let input: unknown;
+      try { input = JSON.parse(raw); } catch { input = null; }
+      if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length !== 1 || !("event" in input) || typeof input.event !== "string" || !["render-error", "window-error", "unhandled-rejection"].includes(input.event)) { sendJson(response, 400, { error: "无效的日志事件" }); return; }
+      serverTrace({ level: "error", scope: "ui", event: input.event });
+      sendJson(response, 204, {});
+      return;
+    }
+
     if (request.method === "GET" && pathname === "/api/log-history") {
       try {
         const source = requestUrl.searchParams.get("source");
@@ -2953,10 +3064,13 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
       let logTail = "";
       child.stdout.on("data", (chunk: Buffer) => { logTail = `${logTail}${chunk}`.slice(-2000); });
       child.stderr.on("data", (chunk: Buffer) => { logTail = `${logTail}${chunk}`.slice(-2000); });
-      child.on("error", (error) => budgetsJobs.set(jobId, { state: "failed", error: error.message }));
+      let budgetSpawnFailed = false;
+      child.on("error", (error) => { budgetSpawnFailed = true; budgetsJobs.set(jobId, { state: "failed", error: error.message }); serverTrace({ level: "error", scope: "budget", event: "refresh-failed" }); });
       child.on("close", (code) => {
+        if (budgetSpawnFailed) return;
         if (code === 0) budgetsJobs.set(jobId, { state: "completed", log: logTail });
         else budgetsJobs.set(jobId, { state: "failed", error: logTail.trim().split("\n").slice(-3).join("\n") || `拉取脚本退出码 ${code}` });
+        serverTrace({ level: code === 0 ? "info" : "error", scope: "budget", event: code === 0 ? "refresh-completed" : "refresh-failed", ...(code === null ? {} : { exitCode: code }) });
       });
       sendJson(response, 202, { jobId });
       return;
@@ -3196,6 +3310,10 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
               preserveArchiveState(root, line, serverLine);
               const serverBills = serverLine?.elabBills;
               const incomingBills = Array.isArray(line.elabBills) ? line.elabBills : null;
+              if (Array.isArray(serverBills) && incomingBills) for (const incoming of incomingBills as Array<Record<string, unknown>>) {
+                const saved = (serverBills as Array<Record<string, unknown>>).find((item) => item.billNo === incoming.billNo);
+                if (saved?.detailSnapshot && !incoming.detailSnapshot) incoming.detailSnapshot = saved.detailSnapshot;
+              }
               if (Array.isArray(serverBills) && serverBills.length && (!incomingBills || !incomingBills.length)) {
                 line.elabBills = serverBills;
               }
@@ -3205,6 +3323,8 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
         const backup = file.replace(".json", ".backup.json");
         if (fsSyncExists(file)) fsCopySync(file, backup);
         await atomicWriteJson(file, { lines: body.lines });
+        const added = new Set((body.lines as Array<Record<string, unknown>>).filter((line) => line.id && !serverLineById.has(String(line.id))).map((line) => String(line.id))).size;
+        if (added) serverTrace({ level: "info", scope: "receipt-lines", event: "added", addedCount: added });
         // 返回合并后的全集：旧快照窗口据此对齐本地 state（否则 UI 持续显示旧归属直到手动刷新）
         sendJson(response, 200, { ok: true, lines: body.lines });
       } catch (error) {
@@ -3324,6 +3444,7 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
         else confirmedQuarters[key] = new Date().toISOString();
         await fs.mkdir(DF_DATA_DIR, { recursive: true });
         await atomicWriteJson(DF_SETTINGS_FILENAME, { ...settings, confirmedQuarters });
+        serverTrace({ level: "info", scope: "df", event: body.confirmed === false ? "quarter-unconfirmed" : "quarter-confirmed" });
         sendJson(response, 200, { ok: true, confirmedQuarters });
       } catch (error) {
         sendJson(response, 500, { error: error instanceof Error ? error.message : "保存确认状态失败" });
@@ -3332,6 +3453,8 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
     }
 
     if (request.method === "POST" && requestUrl.pathname === "/api/df-refresh") {
+      if (dfStarting || [...dfJobs.values()].some((job) => job.state === "running")) { sendJson(response, 409, { error: "工资刷新正在进行，请等待完成" }); return; }
+      dfStarting = true;
       try {
         const body = await readJsonBody(request) as { months?: string[] };
         // 未来发薪月工资单不存在：财务系统查询未来月会残留当前数据，必须拦截在服务端
@@ -3340,22 +3463,36 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
         const months = [...new Set(body.months ?? [])].filter((month) => /^\d{4}-(0[1-9]|1[0-2])$/.test(month) && month <= monthCeiling).sort();
         if (!months.length) { sendJson(response, 400, { error: "所选月份均未到发薪月" }); return; }
         const jobId = `df-${randomUUID()}`;
-        dfJobs.set(jobId, { state: "running" });
-
         const child = startSchoolScript(root, "tools/fetch_salary.py", ["--months", months.join(",")], false, schoolWorkspace);
+        const job: { state: "running" | "completed" | "failed"; error?: string; log?: string; progress: Record<string, string> } = { state: "running", progress: Object.fromEntries(months.map((month) => [month, "queued"])) };
+        dfJobs.set(jobId, job);
         let logTail = "";
         const appendLog = (chunk: Buffer) => { logTail = `${logTail}${chunk}`.slice(-2000); };
-        child.stdout.on("data", appendLog);
+        const decoder = new StringDecoder("utf8");
+        let partial = "";
+        child.stdout.on("data", (chunk: Buffer) => {
+          appendLog(chunk);
+          partial = (partial + decoder.write(chunk)).slice(-16384);
+          const lines = partial.split("\n");
+          partial = lines.pop() ?? "";
+          for (const line of lines) try {
+            const event = JSON.parse(line) as { month?: unknown; status?: unknown };
+            if (typeof event.month === "string" && Object.hasOwn(job.progress, event.month) && typeof event.status === "string" && ["started", "fetched", "skipped", "empty", "failed", "future"].includes(event.status)) job.progress[event.month] = event.status;
+          } catch { /* 子进程的其他输出不是进度事件 */ }
+        });
         child.stderr.on("data", appendLog);
-        child.on("error", (error) => dfJobs.set(jobId, { state: "failed", error: error.message }));
+        let dfSpawnFailed = false;
+        child.on("error", (error) => { dfSpawnFailed = true; job.state = "failed"; job.error = error.message; serverTrace({ level: "error", scope: "df", event: "refresh-failed" }); });
         child.on("close", (code) => {
-          if (code === 0) dfJobs.set(jobId, { state: "completed", log: logTail });
-          else dfJobs.set(jobId, { state: "failed", error: logTail.trim().split("\n").slice(-3).join("\n") || `抓取脚本退出码 ${code}` });
+          if (dfSpawnFailed) return;
+          if (code === 0) { job.state = "completed"; job.log = logTail; }
+          else { job.state = "failed"; job.error = logTail.trim().split("\n").slice(-3).join("\n") || `抓取脚本退出码 ${code}`; }
+          serverTrace({ level: code === 0 ? "info" : "error", scope: "df", event: code === 0 ? "refresh-completed" : "refresh-failed", ...(code === null ? {} : { exitCode: code }) });
         });
         sendJson(response, 202, { jobId });
       } catch (error) {
         sendJson(response, 500, { error: error instanceof Error ? error.message : "无法启动 DF 抓取" });
-      }
+      } finally { dfStarting = false; }
       return;
     }
 
@@ -3517,7 +3654,7 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
     if (request.method === "PUT" && requestUrl.pathname === "/api/labor/roster") {
       try {
         const body = await readJsonBody(request) as { members?: LaborMember[] };
-        if (!Array.isArray(body.members)) { sendJson(response, 400, { error: "缺少 members" }); return; }
+        if (!Array.isArray(body.members)) { serverTrace({ level: "warn", scope: "labor", event: "roster-save-failed" }); sendJson(response, 400, { error: "缺少 members" }); return; }
         const members = body.members
           .filter((member) => member && typeof member.name === "string")
           .map((member, index) => ({
@@ -3531,8 +3668,10 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
           }));
         await fs.mkdir(LABOR_DIR, { recursive: true });
         await atomicWriteJson(path.join(LABOR_DIR, "roster.json"), { members });
+        serverTrace({ level: "info", scope: "labor", event: "roster-saved" });
         sendJson(response, 200, { ok: true, members });
       } catch (error) {
+        serverTrace({ level: "error", scope: "labor", event: "roster-save-failed" });
         sendJson(response, 500, { error: error instanceof Error ? error.message : "保存名单失败" });
       }
       return;
@@ -3543,13 +3682,15 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
         ensureLaborTimer();
         const body = await readJsonBody(request) as { month?: string };
         const parsed = typeof body.month === "string" ? parseLaborMonthKey(body.month) : null;
-        if (!parsed) { sendJson(response, 400, { error: "无效的月份（应为 YYYY-MM）" }); return; }
+        if (!parsed) { serverTrace({ level: "warn", scope: "labor", event: "generate-failed" }); sendJson(response, 400, { error: "无效的月份（应为 YYYY-MM）" }); return; }
         const month = laborMonthKey(parsed[0], parsed[1]);
         const result = await runLaborGenerate(month);
         const members = (await readLaborJson<{ members?: LaborMember[] }>("roster.json", {})).members ?? [];
         await recordLaborGenerated(month, members);
+        serverTrace({ level: "info", scope: "labor", event: "generated" });
         sendJson(response, 200, { ok: true, month, ...result });
       } catch (error) {
+        serverTrace({ level: "error", scope: "labor", event: "generate-failed" });
         sendJson(response, 500, { error: error instanceof Error ? error.message : "生成发放表失败" });
       }
       return;
@@ -3559,21 +3700,23 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
       try {
         const body = await readJsonBody(request) as { month?: string; confirmed?: boolean };
         const parsed = typeof body.month === "string" ? parseLaborMonthKey(body.month) : null;
-        if (!parsed) { sendJson(response, 400, { error: "无效的月份（应为 YYYY-MM）" }); return; }
+        if (!parsed) { serverTrace({ level: "warn", scope: "labor", event: "confirm-failed" }); sendJson(response, 400, { error: "无效的月份（应为 YYYY-MM）" }); return; }
         const month = laborMonthKey(parsed[0], parsed[1]);
         const doc = await readLaborJson<{ months?: Record<string, Record<string, unknown>> }>("months.json", {});
         doc.months = { ...(doc.months ?? {}) };
         const record = { ...(doc.months[month] ?? {}) };
         if (body.confirmed === false) delete record.confirmedAt;
         else {
-          if (!record.generatedAt) { sendJson(response, 400, { error: "当月表格尚未生成，无法确认已发" }); return; }
+          if (!record.generatedAt) { serverTrace({ level: "warn", scope: "labor", event: "confirm-failed" }); sendJson(response, 400, { error: "当月表格尚未生成，无法确认已发" }); return; }
           record.confirmedAt = new Date().toISOString();
         }
         doc.months[month] = record;
         await fs.mkdir(LABOR_DIR, { recursive: true });
         await atomicWriteJson(path.join(LABOR_DIR, "months.json"), doc);
+        serverTrace({ level: "info", scope: "labor", event: body.confirmed === false ? "confirmation-cancelled" : "confirmed" });
         sendJson(response, 200, { ok: true, months: doc.months });
       } catch (error) {
+        serverTrace({ level: "error", scope: "labor", event: "confirm-failed" });
         sendJson(response, 500, { error: error instanceof Error ? error.message : "保存确认状态失败" });
       }
       return;
@@ -3585,8 +3728,10 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
         const next = { enabled: body.enabled === undefined ? true : Boolean(body.enabled) };
         await fs.mkdir(LABOR_DIR, { recursive: true });
         await atomicWriteJson(path.join(LABOR_DIR, "settings.json"), next);
+        serverTrace({ level: "info", scope: "labor", event: next.enabled ? "enabled" : "disabled" });
         sendJson(response, 200, { ok: true, settings: next });
       } catch (error) {
+        serverTrace({ level: "error", scope: "labor", event: "settings-failed" });
         sendJson(response, 500, { error: error instanceof Error ? error.message : "保存设置失败" });
       }
       return;
@@ -4092,24 +4237,28 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
 
     if (request.method === "POST" && requestUrl.pathname === "/api/elab-hc-submit") {
       try {
-        const body = await readJsonBody(request) as { lineId?: string; plan?: { bills?: Array<{ invoiceFile?: string; name?: string; dj?: string; fph?: string }> } };
+        const body = await readJsonBody(request) as { lineId?: string; expenseIds?: string[]; plan?: { bills?: Array<{ invoiceFile?: string; name?: string; dj?: string; sl?: string; fph?: string; paymentBasis?: string }> } };
         // 参数由服务端按 model 重建（invoiceFile 路径始终服务端定）；品名/单价/发票号允许面板编辑覆盖。
         const bodyAny = body as { autoSubmit?: boolean };
-        const plan = await buildElabHcPlan(root, String(body.lineId ?? ""), undefined, experimentalWorkspace, readWorkspaceApiKey, serverTrace, aiRoot());
+        const plan = await buildElabHcPlan(root, String(body.lineId ?? ""), body.expenseIds?.length ? body.expenseIds : undefined, experimentalWorkspace, readWorkspaceApiKey, serverTrace, aiRoot());
         const overrides = body.plan?.bills ?? [];
+        if (!overrides.length) for (const bill of plan.bills) assertElabPaymentBasis(bill.paymentBasis, undefined);
         if (overrides.length) {
           plan.bills = plan.bills.map((bill) => {
             const override = overrides.find((item) => item.invoiceFile === bill.invoiceFile);
+            assertElabPaymentBasis(bill.paymentBasis, override?.paymentBasis);
             if (!override) return bill;
             return {
               ...bill,
               name: typeof override.name === "string" && override.name.trim() ? override.name.trim() : bill.name,
               dj: typeof override.dj === "string" && override.dj.trim() && !Number.isNaN(Number(override.dj)) ? Number(override.dj).toFixed(2) : bill.dj,
+              sl: typeof override.sl === "string" ? override.sl.trim() : bill.sl,
               fph: typeof override.fph === "string" ? override.fph.replace(/\D/g, "") : bill.fph,
             };
           });
           plan.total = Number(plan.bills.reduce((sum, bill) => sum + Number(bill.dj) * Number(bill.sl || 1), 0).toFixed(2));
         }
+        if (plan.bills.some((bill) => !/^\d+$/.test(bill.sl) || Number(bill.sl) < 1 || !bill.dj || !Number.isFinite(Number(bill.dj)) || Number(bill.dj) <= 0)) throw new Error("请核对并填写每项数量和单价");
         const missing = plan.bills.filter((bill) => !bill.fph);
         if (missing.length) {
           throw new Error(`发票号缺失，拒绝填报：${missing.map((bill) => bill.invoiceFile.split("/").pop()).join("、")}（图片发票请先走双源验证补齐）`);
@@ -4132,7 +4281,151 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
       const jobId = requestUrl.searchParams.get("jobId") ?? "";
       const job = elabHcJobs.get(jobId);
       if (!job) { sendJson(response, 404, { error: "任务不存在" }); return; }
-      sendJson(response, 200, { state: job.state, step: job.step, error: job.error, billNo: job.billNo, log: job.log.slice(-80), startedAt: job.startedAt });
+      sendJson(response, 200, { state: job.state, step: job.step, error: job.error, billNo: job.billNo, elabBills: job.elabBills, log: job.log.slice(-80), startedAt: job.startedAt });
+      return;
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/api/research-note-plan") {
+      try {
+        const lineId = requestUrl.searchParams.get("lineId") ?? "";
+        const billNo = (requestUrl.searchParams.get("billNo") ?? "").toUpperCase();
+        if (!/^CSF\d+$/.test(billNo)) throw new Error("请选择有效的软件服务费报账单");
+        const doc = JSON.parse(await fs.readFile(path.join(root, "data", "receipt-lines.json"), "utf8")) as { lines?: Array<{ id?: string; folder?: string; elabBills?: Array<{ billNo?: string; system?: string; amountCny?: number; expenseIds?: string[]; detailSnapshot?: Array<{ expenseId?: string; merchant?: string; occurredAt?: string; paidCurrency?: string; paidAmount?: number; rateDate?: string; rateValue?: string; dj?: string }> }> }> };
+        const line = doc.lines?.find((item) => item.id === lineId);
+        const bill = line?.elabBills?.find((item) => item.system === "wxzc" && item.billNo?.toUpperCase() === billNo);
+        const folder = line?.folder && safeLineFolder(line.folder);
+        if (!line || !bill || !folder) throw new Error("未找到此票据集对应的报账单");
+        const folderPath = path.join(root, folder);
+        if (experimentalWorkspace && !await isWorkspaceMaterialPath(root, folderPath)) throw new Error("票据集不属于当前工作空间");
+        const files = (await fs.readdir(folderPath)).filter((name) => name.toUpperCase().includes(billNo) && /\.pdf$/i.test(name) && !name.includes("科研工作相关性及必要性情况说明"));
+        if (files.length !== 1) throw new Error("未找到唯一的报账单 PDF，请先同步 elab 状态并下载原单");
+        const pdf = path.join(folderPath, files[0]);
+        if (experimentalWorkspace && !await isWorkspaceMaterialPath(root, pdf)) throw new Error("报账单不属于当前工作空间");
+        const code = "from pypdf import PdfReader;import sys;print('\\n'.join((p.extract_text(extraction_mode='layout') or '') for p in PdfReader(sys.argv[1]).pages))";
+        const extracted = await runSchoolPython(root, ["-c", code, pdf], 15000);
+        const parsed = parseCsfPrintedBill(extracted.stdout, billNo);
+        if (bill.amountCny != null && Math.round(bill.amountCny * 100) !== Math.round(parsed.totalCny * 100)) throw new Error("已登记金额与报账单 PDF 不一致，请先核对");
+        const snapshot = bill.detailSnapshot;
+        if (snapshot?.length) validateCsfDetailSnapshot(parsed, snapshot);
+        sendJson(response, 200, { bill: parsed, expenseIds: bill.expenseIds ?? [], detailSnapshot: snapshot ?? [] });
+      } catch (error) { sendJson(response, 400, { error: error instanceof Error ? error.message : "读取报账单失败" }); }
+      return;
+    }
+
+    if (request.method === "POST" && requestUrl.pathname === "/api/research-note-generate") {
+      try {
+        const body = await readJsonBody(request) as { lineId?: string; billNo?: string; profileId?: string; facts?: string; useSignature?: boolean; projectMode?: string; projectId?: string; lineIndexes?: unknown };
+        const profileId = body.profileId ?? "";
+        if (experimentalWorkspace && profileId !== workspaceProfileId) throw new Error("用户不属于当前工作空间");
+        const writer = await trafficNoteWriter(root, profileId);
+        if (!writer.organization.includes("华东师范大学") || !writer.organization.includes("数据科学与工程学院")) throw new Error("此说明仅适用于数据科学与工程学院用户");
+        const billNo = String(body.billNo ?? "").toUpperCase();
+        if (!/^CSF\d+$/.test(billNo)) throw new Error("请选择有效的 CSF 报账单");
+        const port = request.socket.localPort;
+        if (!port) throw new Error("无法定位服务");
+        const route = experimentalWorkspace ? `/workspace/${workspaceProfileId}/api/research-note-plan` : "/api/research-note-plan";
+        const query = new URLSearchParams({ lineId: String(body.lineId ?? ""), billNo });
+        const planResponse = await fetch(`http://127.0.0.1:${port}${route}?${query}`);
+        const plan = await planResponse.json() as { bill?: { billNo: string; totalCny: number; lines: Array<{ name: string; amountCny: number; remark: string }> }; expenseIds?: string[]; detailSnapshot?: Array<{ expenseId?: string; merchant?: string; occurredAt?: string; paidCurrency?: string; paidAmount?: number; rateDate?: string; rateValue?: string; dj?: string }>; error?: string };
+        if (!planResponse.ok || !plan.bill) throw new Error(plan.error ?? "无法读取报账单");
+        const selectedLines = selectResearchNoteLines(plan.bill, body.lineIndexes);
+        const linesDoc = JSON.parse(await fs.readFile(path.join(root, "data", "receipt-lines.json"), "utf8")) as { lines?: Array<{ id?: string; folder?: string; projectId?: string }> };
+        const line = linesDoc.lines?.find((item) => item.id === body.lineId);
+        const folder = line?.folder && safeLineFolder(line.folder);
+        if (!line || !folder) throw new Error("票据集不存在");
+        if (body.projectMode !== "own" && body.projectMode !== "other") throw new Error("请选择一个科研项目或非本人项目");
+        if (body.projectMode === "other" && body.useSignature) throw new Error("非本人项目请由项目负责人签字");
+        let project = "";
+        if (body.projectMode === "own") {
+          const projectId = String(body.projectId ?? "");
+          if (!projectId || path.basename(projectId) !== projectId || projectId === "." || projectId === "..") throw new Error("请选择有效的科研项目");
+          const data = JSON.parse(await fs.readFile(path.join(root, "data", "budgets", `${projectId}.json`), "utf8").catch(() => "{}")) as { projectName?: string };
+          project = data.projectName?.trim() ?? "";
+          if (!project) throw new Error("所选科研项目不存在，请刷新项目列表");
+        }
+        const targetFolder = path.join(root, folder);
+        const filename = `${billNo}_科研工作相关性及必要性情况说明_待核对.docx`;
+        const target = path.join(targetFolder, filename);
+        if (experimentalWorkspace && !await isWorkspaceMaterialPath(root, target)) throw new Error("目标文件不属于当前工作空间");
+        if (existsSync(target)) throw new Error("该报账单已有同名说明，请先备份或移除原文件");
+        const facts = String(body.facts ?? "").trim().slice(0, 2000);
+        const prompt = researchNotePrompt(body.projectMode === "own" ? { mode: "own", projectName: project } : { mode: "other" }, facts);
+        const settings = await readAiSettings(aiRoot()) ?? normalizeAiSettings({});
+        let draft = "";
+        if (settings.backend === "api") {
+          const key = await readWorkspaceApiKey();
+          if (!key) throw new Error("请先设置 AI API Key");
+          const provider = apiProviderForApiKey(key, settings.apiBaseUrl);
+          draft = await callChatModel(provider, key, { model: settings.model || provider.defaultModel, prompt, maxTokens: 1024, disableThinking: true });
+        } else if (settings.backend === "codex") draft = await runBoundCodex(["exec", "--skip-git-repo-check", ...(settings.model ? ["-m", settings.model] : []), "-c", "model_reasoning_effort=low", "-c", "mcp_servers={}", "-c", "skills.include_instructions=false", prompt], 90000);
+        else if (settings.backend === "opencode") draft = await runBoundOpencode([...(settings.model ? ["-m", settings.model] : []), "--", prompt], 90000);
+        else throw new Error("请先设置 AI 识别后端");
+        draft = draft.replace(/[,，]?本人不作真实性或合规性承诺[。.]?/g, "。").replace(/。{2,}/g, "。");
+        if (!draft.trim()) throw new Error("AI 未生成正文");
+        const temp = await fs.mkdtemp(path.join(tmpdir(), "receipt-research-"));
+        try {
+          const model = await readFormalModel(root) as { expenses?: Array<Record<string, unknown>>; evidence?: Array<Record<string, unknown>>; links?: Array<Record<string, unknown>>; exchangeRates?: Array<{ currency: string; cnyRate: number; effectiveDate?: string; updatedAt?: string }> } | null;
+          const ids = new Set(plan.expenseIds ?? []);
+          const candidates = (model?.expenses ?? []).filter((item) => ids.has(String(item.id)));
+          const notes: string[] = [];
+          const lines = await Promise.all(selectedLines.map(async ({ line: item, index }) => {
+            const saved = plan.detailSnapshot?.[index];
+            if (saved) {
+              return csfSnapshotResearchLine(item, saved);
+            }
+            const matching = candidates.filter((expense) => {
+              const merchant = String(expense.merchant ?? "");
+              const month = String(expense.occurredAt ?? "").slice(0, 7);
+              return Boolean(merchant && item.remark.includes(merchant) && (!month || item.remark.includes(month)));
+            });
+            if (matching.length !== 1) { notes.push("部分明细未能唯一关联支付记录，请核对实付金额。"); return { ...item, service: item.remark.replace(/[（(].*/, "").trim(), period: "见报账单", original: "待核对", rate: "原单未列明", amount: item.amountCny.toFixed(2) }; }
+            const expense = matching[0];
+            let original = "待核对", currency = "";
+            try {
+              const paid = elabPayment(expense, model?.evidence ?? [], model?.links ?? [], model?.exchangeRates ?? []);
+              original = `${paid.currency} ${paid.amount}`; currency = paid.currency;
+              if (paid.currency === "CNY" && Math.round(paid.amount * 100) !== Math.round(item.amountCny * 100)) notes.push(`报账单 ${item.amountCny.toFixed(2)} 元与支付记录 ${paid.amount.toFixed(2)} 元存在差异，请核对。`);
+            } catch { notes.push("部分支付金额未能可靠提取，请核对。"); }
+            let service = elabServiceName(expense, model?.evidence ?? [], model?.links ?? []);
+            const primary = (model?.links ?? []).find((link) => link.expenseId === expense.id && link.role === "primary");
+            const source = (model?.evidence ?? []).find((item) => item.id === primary?.evidenceId);
+            if (typeof source?.path === "string" && /\.pdf$/i.test(source.path)) {
+              const candidate = path.join(targetFolder, path.basename(source.path));
+              if (existsSync(candidate) && (!experimentalWorkspace || await isWorkspaceMaterialPath(root, candidate))) {
+                const text = await pdfText(candidate, root).catch(() => "");
+                const match = text.match(/^\s*([A-Za-z][A-Za-z0-9 .+_-]{1,39}?)\s+Subscription\b/im);
+                const productAnchor = service.match(/[A-Za-z][A-Za-z0-9]{3,}/)?.[0];
+                if (match && productAnchor && match[1].toLowerCase().includes(productAnchor.toLowerCase())) service = match[1].trim();
+              }
+            }
+            return { ...item, service, period: String(expense.occurredAt ?? "").slice(0, 7), original, rate: currency === "CNY" ? "不适用" : "原单未列明", amount: item.amountCny.toFixed(2) };
+          }));
+          const signature = body.useSignature ? profileSignaturePath(root, safeProfileId(profileId) ?? "") : "";
+          if (body.useSignature && (!signature || !existsSync(signature))) throw new Error("当前用户尚未保存电子签名");
+          if (experimentalWorkspace && signature && !await isWorkspaceProfilePath(root, workspaceProfileId, signature)) throw new Error("签名不属于当前工作空间");
+          const selectedTotal = selectedLines.reduce((sum, item) => sum + Math.round(item.line.amountCny * 100), 0) / 100;
+          const dateParts = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+          const datePart = (type: "year" | "month" | "day") => dateParts.find((part) => part.type === type)?.value ?? "";
+          const today = `${datePart("year")}-${datePart("month")}-${datePart("day")}`;
+          const payload = { draft: draft.trim(), total: selectedTotal.toFixed(2), lines, notes: [...new Set(notes)].join(" "), signature, date: today };
+          const jsonPath = path.join(temp, "payload.json");
+          await fs.writeFile(jsonPath, JSON.stringify(payload), { mode: 0o600 });
+          const configuredTemplate = path.join(root, "01_报销材料", "99_政策与模板", "02_报销模板", "科研工作相关性及必要性情况说明_模板.docx");
+          const bundledTemplate = path.join(schoolCodeRoot(), "templates", "research-necessity.docx");
+          const template = existsSync(configuredTemplate) ? configuredTemplate : bundledTemplate;
+          if (!existsSync(template)) throw new Error("科研说明模板不存在，请先配置模板");
+          await runSchoolPython(root, [path.join(schoolCodeRoot(), "tools", "research_note_doc.py"), template, target, jsonPath], 30000, schoolWorkspace);
+        } finally { await fs.rm(temp, { recursive: true, force: true }); }
+        await withReceiptMetaWrite(async () => {
+          const metaPath = path.join(root, "data", "receipt-meta.json");
+          const metaDoc = JSON.parse(await fs.readFile(metaPath, "utf8").catch(() => "{}")) as { metadata?: Record<string, unknown> };
+          metaDoc.metadata ??= {};
+          const relative = toPosix(path.relative(root, target));
+          metaDoc.metadata[relative] = { classifiedRequirementId: "research-necessity-note", classifiedWorkflowNodeId: "research-necessity-note", relatedCsfBillNo: billNo, researchNoteSigned: body.useSignature === true, note: "草稿待核对" };
+          await atomicWriteJson(metaPath, metaDoc);
+        });
+        sendJson(response, 200, { path: toPosix(path.relative(root, target)), billNo, draft });
+      } catch (error) { sendJson(response, 400, { error: error instanceof Error ? error.message : "生成说明失败" }); }
       return;
     }
 
@@ -4151,14 +4444,17 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
 
     if (request.method === "POST" && requestUrl.pathname === "/api/elab-csf-submit") {
       try {
-        const body = await readJsonBody(request) as { lineId?: string; autoSubmit?: boolean; plan?: { bills?: Array<{ name?: string; dj?: string; bz?: string }> } };
+        const body = await readJsonBody(request) as { lineId?: string; autoSubmit?: boolean; expenseIds?: string[]; plan?: { bills?: Array<{ expenseId?: string; name?: string; dj?: string; bz?: string; paymentBasis?: string }> } };
         // 参数由服务端按 model 重建；品名/金额/备注允许面板编辑覆盖（fph 留空合法——境外服务无中国发票）。
-        const plan = await buildElabCsfPlan(root, String(body.lineId ?? ""), undefined, experimentalWorkspace);
+        const plan = await buildElabCsfPlan(root, String(body.lineId ?? ""), body.expenseIds?.length ? body.expenseIds : undefined, experimentalWorkspace);
         const overrides = body.plan?.bills ?? [];
+        if (!overrides.length) for (const bill of plan.bills) assertElabPaymentBasis(bill.paymentBasis, undefined);
         if (overrides.length) {
           plan.bills = plan.bills.map((bill, index) => {
-            const override = overrides[index];
+            const override = overrides.find((item) => item.expenseId === bill.expenseId) ?? (overrides.every((item) => !item.expenseId) ? overrides[index] : undefined);
+            assertElabPaymentBasis(bill.paymentBasis, override?.paymentBasis);
             if (!override) return bill;
+            if (bill.paymentBasis && typeof override.bz === "string" && !override.bz.includes(bill.paymentBasis)) throw new Error("外币备注必须保留实付金额、汇率日期及汇率，请重新生成计划");
             return {
               ...bill,
               name: typeof override.name === "string" && override.name.trim() ? override.name.trim() : bill.name,
@@ -4168,12 +4464,13 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
           });
           plan.total = Number(plan.bills.reduce((sum, bill) => sum + Number(bill.dj) * Number(bill.sl || 1), 0).toFixed(2));
         }
+        if (plan.bills.some((bill) => bill.paymentBasis && Math.abs(Math.round(Number(bill.dj) * 100) - Math.round(bill.paidAmount * Number(bill.rateValue) * 100)) > 1)) throw new Error("外币金额与确认的汇率不一致，请重新核对填报计划");
         const jobId = `elabcsf-${randomUUID()}`;
         const job: ElabHcJob = { state: "running", lineId: plan.lineId, step: "启动", log: [], startedAt: Date.now(), billNo: "" };
         elabHcJobs.set(jobId, job);
         serverTrace({ level: "info", scope: "elab-csf", event: "start", detail: `${plan.bills.length} 笔明细 · 合计 CNY ${plan.total.toFixed(2)} · 附件 ${plan.attachments.length} 份（invoice/receipt）${body.autoSubmit !== false ? " · 自动提交" : " · 仅草稿"}`, task: "elab前置单" });
         const taskSpan = workspaceDiagnostics.beginSpan("receipt.elab-csf");
-        try { taskSpan.run(() => startElabCsfJob(root, job, jobId, { bills: plan.bills.map(({ invoiceFile: _if, merchant: _m, dj, ...rest }) => ({ ...rest, zj: dj })), attachments: plan.attachments, expenseIds: plan.expenseIds, autoSubmit: body.autoSubmit !== false, dumpDir: "data/autobx_logs/elab_dumps" }, schoolWorkspace, serverTrace, taskSpan)); } catch (error) { taskSpan.end(true); throw error; }
+        try { taskSpan.run(() => startElabCsfJob(root, job, jobId, { bills: plan.bills.map(({ invoiceFile: _if, merchant: _m, dj, ...rest }) => ({ ...rest, zj: dj })), attachments: plan.attachments, expenseIds: plan.expenseIds, detailSnapshot: plan.bills, autoSubmit: body.autoSubmit !== false, dumpDir: "data/autobx_logs/elab_dumps" }, schoolWorkspace, serverTrace, taskSpan)); } catch (error) { taskSpan.end(true); throw error; }
         sendJson(response, 200, { jobId });
       } catch (error) {
         sendJson(response, 400, { error: error instanceof Error ? error.message : "无法启动 CSF 填报" });
@@ -4241,7 +4538,8 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
           campus: (requestUrl.searchParams.get("campus") ?? "").trim(),
           approver: (requestUrl.searchParams.get("approver") ?? "").trim(),
         };
-        const plan = await buildSubmitPlan(root, lineId, applicantName, employeeNo, group || undefined, deliveryHint, experimentalWorkspace);
+        const homeCity = (requestUrl.searchParams.get("homeCity") ?? "").trim().slice(0, 30);
+        const plan = await buildSubmitPlan(root, lineId, applicantName, employeeNo, group || undefined, deliveryHint, experimentalWorkspace, homeCity);
         // 后台查重：不阻塞清单生成，面板轮询 /api/draft-check 取结果。
         void ensureDraftCheck(root, draftChecks, lineId, plan.summary, plan.expectedAmount, schoolWorkspace).catch((error) => {
           draftChecks.set(lineId, { state: "error", checkedAt: Date.now(), error: error instanceof Error ? error.message : "草稿箱检查无法启动" });
@@ -4259,7 +4557,7 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
         const pick = (key: string) => (typeof body.plan?.[key] === "string" ? (body.plan![key] as string).trim() : "");
         // 姓名/工号来自前端回传的 plan（userProfiles）；空值由 e2e 侧默认值兜底。
         const planGroup = typeof body.plan?.group === "string" && body.plan.group ? body.plan.group : "";
-        const plan = await buildSubmitPlan(root, String(body.lineId ?? ""), pick("travelerName"), pick("travelerSno"), planGroup || undefined, undefined, experimentalWorkspace);
+        const plan = await buildSubmitPlan(root, String(body.lineId ?? ""), pick("travelerName"), pick("travelerSno"), planGroup || undefined, undefined, experimentalWorkspace, pick("homeCity").slice(0, 30));
         const campus = pick("campus") || plan.campus;
         const approver = pick("approver") || plan.approver;
         if (!campus || !approver) throw new Error("请先在投递设置中填写校区与协同审批人");
@@ -4267,7 +4565,9 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
         // 自动撤旧重交：草稿查重命中同摘要旧单 → 开单前先撤，释放发票并保证全系统只有一张有效草稿。
         const check = draftChecks.get(String(body.lineId ?? ""));
         if (check?.state === "error") throw new Error(`草稿查重未完成：${check.error ?? "未知原因"}——请先人工核对财务系统草稿箱（撤销/处理旧草稿）再重新发起`);
-        const revokeBillNo = check?.state === "matched" && check.match?.billNo ? check.match.billNo : "";
+        const requestedRevokeBillNo = pick("revokeBillNo");
+        if (requestedRevokeBillNo && !/^4\d{6}$/.test(requestedRevokeBillNo)) throw new Error("待清理的草稿单号无效");
+        const revokeBillNo = requestedRevokeBillNo || (check?.state === "matched" && check.match?.billNo ? check.match.billNo : "");
         // 发票/附件路径存在性校验：材料改名（规范命名重建）或移动后，旧面板里的 plan 快照会指向失效路径——
         // 直接报错要求重新生成计划，而不是 spawn 后 FileNotFoundError 中途炸掉（2026-09-27 出租车发票改名实证）
         const missing = [...plan.invoicePaths, ...plan.attachmentPaths].filter((p) => !fsSyncExists(path.join(root, p)));
@@ -4276,11 +4576,12 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
         }
         const projectCode = pick("projectId") || plan.projectId;
         const config: Record<string, unknown> = {
+          lineId: String(body.lineId ?? ""),
           invoicePaths: plan.invoicePaths,
           attachmentPaths: plan.attachmentPaths,
           attachmentDesc: pick("attachmentDesc") || plan.attachmentDesc,
           summary: pick("summary") || plan.summary,
-          payRemark: pick("payRemark") || plan.payRemark,
+          payRemark: pick("payRemark") || plan.payRemark || pick("summary").replace(pick("travelerName"), "").trim(),
           campus,
           approver,
           projectId: projectCode,
@@ -4295,8 +4596,9 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
           expensesTotal: plan.expensesTotal,
           // 手工标注字段包：系统 OCR 拒绝解析时 e2e 自动填「手工标注」表单（PDF 文本层/图片视觉模型）
           invoiceMeta: await buildInvoiceMeta(root, plan.invoicePaths, readWorkspaceApiKey, serverTrace, aiRoot()),
+          flightSchedules: plan.flightSchedules,
           // 全自动递交：保存草稿后同会话校验（单号/金额/摘要/项目）并直接提交申请；默认开，前端可关回「草稿就绪人工确认」
-          autoSubmit: pick("autoSubmit") !== "false",
+          autoSubmit: plan.tripPeriodKnown && pick("autoSubmit") !== "false",
         };
         if (!plan.invoicePaths.length) throw new Error("该票据集没有已归类的发票，无法线上开单");
 
@@ -4327,8 +4629,70 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
 
     if (request.method === "GET" && requestUrl.pathname === "/api/online-submit-status") {
       const jobId = requestUrl.searchParams.get("jobId") ?? "";
-      const job = onlineSubmitJobs.get(jobId);
+      let job = onlineSubmitJobs.get(jobId);
+      // 进程重启后，只从与本任务配置完全一致的已完成证据恢复待确认草稿。
+      if (!job && /^online-[0-9a-f-]{36}$/i.test(jobId)) {
+        try {
+          const configFile = path.join(root, "data", "autobx_logs", `online_${jobId}.json`);
+          const config = JSON.parse(await fs.readFile(configFile, "utf8")) as Record<string, unknown>;
+          const evidenceRoot = path.join(root, "data", "autobx_logs", "evidence");
+          const matches: Array<{ billNo: string; dir: string }> = [];
+          for (const item of await fs.readdir(evidenceRoot, { withFileTypes: true })) {
+            if (!item.isDirectory() || !item.name.endsWith("_full")) continue;
+            const dir = path.join(evidenceRoot, item.name);
+            try {
+              const evidence = JSON.parse(await fs.readFile(path.join(dir, "summary.json"), "utf8")) as { status?: unknown; billNo?: unknown; config?: unknown };
+              if (evidence.status === "DRAFT-READY" && typeof evidence.billNo === "string" && /^4\d{6}$/.test(evidence.billNo) && isDeepStrictEqual(evidence.config, config)) matches.push({ billNo: evidence.billNo, dir });
+            } catch { /* 非完整证据包 */ }
+          }
+          if (matches.length === 1 && config.autoSubmit === false) {
+            const invoices = Array.isArray(config.invoicePaths) ? config.invoicePaths.filter((p): p is string => typeof p === "string") : [];
+            const lines = JSON.parse(await fs.readFile(path.join(root, "data", "receipt-lines.json"), "utf8")) as { lines?: Array<{ id?: string; folder?: string }> };
+            const lineId = typeof config.lineId === "string" ? config.lineId : lines.lines?.find((line) => line.folder && invoices.length > 0 && invoices.every((p) => p.startsWith(`${line.folder}/`)))?.id;
+            if (lineId) {
+              job = { state: "running", mode: "full", lineId, step: "正在重新核对财务草稿", progress: 99, billNo: matches[0].billNo, evidence: matches[0].dir, log: ["找到本次任务的完成证据，正在实时核对财务草稿"], startedAt: (await fs.stat(configFile)).mtimeMs, needsLiveDraftCheck: true };
+              onlineSubmitJobs.set(jobId, job);
+              draftChecks.delete(lineId);
+              void ensureDraftCheck(root, draftChecks, lineId, String(config.summary ?? ""), String(config.totalExpected ?? ""), schoolWorkspace).catch((error) => {
+                draftChecks.set(lineId, { state: "error", checkedAt: Date.now(), error: error instanceof Error ? error.message : "草稿核对失败" });
+              });
+            }
+          }
+        } catch { /* 没有唯一、可验证的完成证据时不能恢复 */ }
+      }
       if (!job) { sendJson(response, 404, { error: "任务不存在" }); return; }
+      if (job.needsLiveDraftCheck && job.lineId) {
+        const check = draftChecks.get(job.lineId);
+        if (check?.state === "matched" && check.match?.billNo === job.billNo && check.match?.amountMatch !== false) {
+          job.state = "awaiting";
+          job.step = "#16 财务草稿已重新核对";
+          job.progress = 100;
+          job.needsLiveDraftCheck = false;
+        } else if (check && check.state !== "running") {
+          job.state = "failed";
+          job.error = check.error || "财务系统未找到与本次任务一致的草稿，请核对后重试";
+          job.needsLiveDraftCheck = false;
+        }
+      }
+      // 浏览器关闭可能卡住；只有脚本输出的完成证据和回读单号一致，才解除等待。
+      if (job.state === "running" && !job.needsLiveDraftCheck && job.mode === "full" && job.billNo && job.evidence) {
+        try {
+          const evidenceDir = path.resolve(job.evidence);
+          const allowedDir = path.resolve(root, "data", "autobx_logs", "evidence");
+          if (evidenceDir.startsWith(`${allowedDir}${path.sep}`)) {
+            const evidence = JSON.parse(await fs.readFile(path.join(evidenceDir, "summary.json"), "utf8")) as { status?: unknown; billNo?: unknown };
+            if (evidence.status === "DRAFT-READY" && evidence.billNo === job.billNo) {
+              job.state = "awaiting";
+              job.progress = 100;
+              const completedChild = job.child;
+              const timer = setTimeout(() => {
+                if (completedChild && completedChild.exitCode === null && completedChild.signalCode === null) completedChild.kill("SIGTERM");
+              }, 8000);
+              timer.unref();
+            }
+          }
+        } catch { /* 证据尚未写完时继续等待脚本完成 */ }
+      }
       sendJson(response, 200, { state: job.state, step: job.step, progress: job.progress ?? 0, error: job.error, billNo: job.billNo, log: job.log.slice(-500), startedAt: job.startedAt });
       return;
     }
@@ -4359,8 +4723,9 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
         if (!job) throw new Error("任务不存在");
         if (job.state !== "awaiting") throw new Error("当前状态不可执行该操作");
         if (!job.billNo) throw new Error("缺少草稿单号");
+        const originalConfig = JSON.parse(await fs.readFile(path.join(root, "data", "autobx_logs", `online_${String(body.jobId)}.json`), "utf8")) as { totalExpected?: string; expensesTotal?: number; projectId?: string };
         const config = body.action === "confirm"
-          ? { submitOnly: true, submitBillNo: job.billNo, submitGroup: job.group ?? "" }
+          ? { submitOnly: true, submitBillNo: job.billNo, submitGroup: job.group ?? "", totalExpected: originalConfig.totalExpected || String(originalConfig.expensesTotal ?? ""), projectId: originalConfig.projectId ?? "" }
           : { cleanupOnly: true, revokeBillNo: job.billNo };
         job.mode = body.action === "confirm" ? "submit" : "cleanup";
         job.state = body.action === "confirm" ? "submitting" : "withdrawing";
@@ -4375,7 +4740,7 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
           const linesDoc = JSON.parse(await fs.readFile(path.join(root, "data", "receipt-lines.json"), "utf8")) as { lines?: Array<{ id?: string; kind?: string }> };
           kind = String((linesDoc.lines ?? []).find((l) => l.id === job.lineId)?.kind ?? "");
         } catch { /* kind 未知按差旅处理 */ }
-        const scriptName = kind === "日常" ? "submit_draft.py" : "auto_bx_e2e_full.py";
+        const scriptName = body.action === "withdraw" ? "auto_bx_e2e_full.py" : kind === "日常" ? "submit_draft.py" : "auto_bx_e2e_full.py";
         const taskSpan = workspaceDiagnostics.beginSpan("receipt.online-submit");
         try { taskSpan.run(() => startE2eJob(root, job, decideId, config, scriptName, schoolWorkspace, serverTrace, taskSpan)); } catch (error) { taskSpan.end(true); throw error; }
         sendJson(response, 200, { ok: true });
@@ -4714,6 +5079,7 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
         const savedAccount = profiles.find((profile) => profile.id === profileId)?.profile?.schoolSsoAccount ?? "";
         const account = typeof body === "object" && body !== null && "schoolSsoAccount" in body && typeof body.schoolSsoAccount === "string" ? body.schoolSsoAccount : savedAccount;
         const validation = await verifyEcnuSso(root, profileId, account, workspaceCredentials, workspaceService(SCHOOL_SSO_KEYCHAIN_SERVICE));
+        serverTrace({ level: validation.state === "success" ? "info" : "warn", scope: "school", event: validation.state === "success" ? "sso-verified" : "sso-unverified" });
         if (validation.state === "success" && validation.identity) {
           const updateProfile = async () => {
             const profiles = experimentalWorkspace ? await readUserProfilesStrict(root) : await readUserProfiles(root);
@@ -4728,6 +5094,7 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
         }
         sendJson(response, 200, { validation });
       } catch (error) {
+        serverTrace({ level: "error", scope: "school", event: "sso-unverified" });
         sendJson(response, 500, { error: error instanceof Error ? error.message : "无法验证学校 SSO" });
       }
       return;
@@ -4836,6 +5203,7 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
 
     type AutoClassificationRequest = {
       background?: boolean;
+      onlyUnclassified?: boolean;
       lineId?: string;
       folder?: string;
       paths?: string[];
@@ -4878,6 +5246,12 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
           throw new Error("没有可分类的本地文件");
         }
 
+        const metadataAtStart = await withReceiptMetaWrite(async () => {
+          const doc = await fs.readFile(path.join(root, "data", "receipt-meta.json"), "utf8")
+            .then((text) => JSON.parse(text) as { metadata?: Record<string, ReceiptMeta> })
+            .catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return { metadata: {} as Record<string, ReceiptMeta> }; throw error; });
+          return new Map(inputs.map((item) => [item.path, doc.metadata?.[item.path]]));
+        });
         try {
           // 强规则前置：版式固定的票据（铁路电子客票等）本地归类即可达到 100% 精度，不占用 AI 配额、不受 AI 抖动影响。
           const labels = new Map(requirements.map((item) => [item.id, item.label]));
@@ -4899,6 +5273,10 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
               });
               const metaDoc = JSON.parse(raw) as { metadata?: Record<string, ReceiptMeta> };
               const metadata = metaDoc.metadata ?? {};
+              // 模型运行期间文件元数据发生变化，保留更新后的信息，不写入过期结果或改名。
+              const pending = assignments.filter((assignment) => isDeepStrictEqual(metadata[assignment.path], metadataAtStart.get(assignment.path))
+                && (!body.onlyUnclassified || (!metadata[assignment.path]?.classifiedWorkflowNodeId && !metadata[assignment.path]?.classifiedRequirementId)));
+              assignments.splice(0, assignments.length, ...pending);
               const conflictingManual = new Set<string>();
               for (const assignment of assignments) {
                 const saved = metadata[assignment.path];
@@ -5025,7 +5403,7 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
             if (!savedApiKey) throw new Error("请先在 AI 后端设置中保存 API Key");
             apiProvider = apiProviderForApiKey(savedApiKey, (await readAiSettings(aiRoot()) ?? normalizeAiSettings({})).apiBaseUrl);
           }
-          const prompt = `你是高校报销票据自动归类器。请根据每份材料的文件名、提取文本和图片附件，将每份材料直接归入最合适的一个材料项。不要要求人工确认；即使信息不完整，也必须选择最接近的一项。
+          const prompt = `你是高校报销票据自动归类器。请根据每份材料的文件名、提取文本和图片附件，将每份材料直接归入最合适的一个材料项。材料类别选择最接近的一项；金额、日期、商户、航班只从当前文件提取，看不清或没有时留空，不从其他资料猜测。
 
 【凭证类型判定，优先级最高】
 - 发票：文本或图片含“电子发票/数电发票/增值税发票”字样，且有“发票号码+开票日期”结构（常含税率、税额、价税合计）。旅行社代订机票、退改费开具的电子发票也是发票，不是支付截图。发票必须归入发票类材料项（如 交通发票、住宿发票、机票发票、注册费发票、日常网购商品电子发票），绝不归入支付凭证。
@@ -5033,21 +5411,21 @@ export function createLocalMaterialsMiddleware(options: { experimentalWorkspaceR
 - 收据 Receipt：境外收据（Receipt、Amount Paid）。
 - 费用清单：套餐价格、收费标准、产品页面截图。
 
+【AI 订阅产品】
+- chatgpt-receipt、chatgpt-payment、chatgpt-fee-schedule 是兼容历史数据的通用 AI 订阅材料项，适用于 OpenAI、Google、Anthropic 等服务，不表示材料一定是 ChatGPT。依据材料内容区分具体服务和套餐，goodsName 填实际产品名（例如 Google AI Pro、ChatGPT Plus）；不确定时留空，禁止从节点 ID 或候选名称猜测产品。支付记录仅能依据明确内容或同批交易证据判断产品。
+
 【日期字段与云服务】
 - documentDate 是本文件的日期：发票用开票日期，收据用开具日期，支付记录用交易日期。不要用账单所属期、扣款提醒日、账单生成日期或票据集名称推断付款日。
 - paymentDate 是本文件明确显示的实际扣款日期，格式为 YYYY-MM-DD。云服务和 AI 订阅的支付记录读取付款时间、扣款时间、成功交易时间；收据读取 Date paid、Payment date 等字段；发票仅在明确写出实际付款日时填写。若日期缺失或冲突，返回空字符串；费用清单的 paymentDate 始终为空。不要把开票日期抄成付款日期，也不要跨文件猜日期。
 - 智谱 BigModel 的固定数电版式使用 zhipu-invoice（智谱 BigModel 发票）。实际支付明细使用 zhipu-payment。
 
 【其他归类规则】
-台灯、打印复印纸、文件夹、订书机、计算器、纸巾水杯等桌面办公用品（装备处《材料易耗品低值品-办公用品分类》的辅助/桌面/书写用品）不属于低值设备，须归办公用品发票（office-supplies-invoice / office-supplies-proof），绝不归入低值设备发票或购买截图。elab 系统打印的「材料、易耗品、低值品报账单」「软件服务费报账单」（含报账单编号 HC/CSF、报账人、经费号、审核意见）是前置报账单而非发票：编号 HC 开头归 low-value-gear-elab（elab 资产入账单），CSF 开头归 cloud-services-csf（软件服务费报账单），goodsName 填报账单编号。登机牌/登机凭证/boarding pass 不是发票也不是支付凭证，须按航班方向归入去程或返程交通凭证（结合航线城市与日期判断）；若同一张凭证同时包含去程与返程（往返订单、往返行程单、携程往返凭证等），归入去程交通凭证并在 reason 中写明"往返合一"。支付凭证永远归入支付凭证节点（如交通支付凭证），绝不归入去程/返程交通凭证。纯通知/日程类材料（会议通知、第四轮通知、邀请函）归入 conference-notice（会议通知/日程）；含注册费价格表或缴费方式说明的页面（如官网「会议注册、费用及缴费方式」）归入 registration-fee（注册费标准）——按页面主要性质区分，两者都是国内会议报销必需材料；铁路电子客票和航空运输电子行程单优先归入“交通发票”。支付类截图若未写明用途，须优先按金额、币种、日期和商户与“已有材料”中的收据、发票或费用清单配对（金额一致或接近即视为配对）：注册费材料对应会议注册支付凭证，会员费材料对应会员费支付凭证，明确的机票/车票或交通订单对应交通支付凭证，明确的住宿订单对应住宿支付凭证；携程等平台同时销售机票和酒店，平台名称本身不能区分用途，云服务/AI 订阅商户（如智谱、六六云、OpenAI）对应相应云服务的支付记录。仅当支付截图与任何已有材料都无法配对、且明确来自电商购物订单时，才可归入日常网购商品。同一笔交易的多张购买截图（同商户、同金额）必须归入同一个材料项，不得一张归低值设备截图、另一张归办公用品截图。文件名中的旧标签可能反映历史错误归类，以文本与图片内容为准，不得仅凭文件名词语归入支付凭证。仅返回 JSON 数组，禁止 Markdown 或额外文字。数组元素格式：{"path":"原路径","requirementId":"候选 ID","reason":"不超过30字的判断依据","note":"不超过12字的补充说明（如会议简称、往返合一、改签费等上下文，用于文件名备注；无则空字符串）","documentDate":"YYYY-MM-DD或空字符串","paymentDate":"YYYY-MM-DD或空字符串","issuer":"商户简称或空字符串","amount":"不带货币符号的金额或空字符串","currency":"CNY/USD/SGD/EUR/THB 或空字符串","goodsName":"商品品名：发票/购买截图/账单明细中的具体商品名（不超过8个字，如 扩展坞、移动硬盘、收纳盒；无法识别则空字符串）"}。电子发票的红色监制章若为「上海税务局」，note 填「上海监制」；监制章为其他省市的，note 填对应省市监制（如「浙江监制」）——该信息决定购买截图是否可免。
+台灯、打印复印纸、文件夹、订书机、计算器、纸巾水杯等桌面办公用品（装备处《材料易耗品低值品-办公用品分类》的辅助/桌面/书写用品）不属于低值设备，须归办公用品发票（office-supplies-invoice / office-supplies-proof），绝不归入低值设备发票或购买截图。elab 系统打印的「材料、易耗品、低值品报账单」「软件服务费报账单」（含报账单编号 HC/CSF、报账人、经费号、审核意见）是前置报账单而非发票：编号 HC 开头归 low-value-gear-elab（elab 资产入账单），CSF 开头归 cloud-services-csf（软件服务费报账单），goodsName 填报账单编号。登机牌/登机凭证/boarding pass 不是发票也不是支付凭证，须按航班方向归入去程或返程交通凭证（结合航线城市与日期判断）；若同一张凭证同时包含去程与返程（往返订单、往返行程单、携程往返凭证等），归入去程交通凭证并在 reason 中写明"往返合一"。支付凭证永远归入支付凭证节点（如交通支付凭证），绝不归入去程/返程交通凭证。纯通知/日程类材料（会议通知、第四轮通知、邀请函）归入 conference-notice（会议通知/日程）；含注册费价格表或缴费方式说明的页面（如官网「会议注册、费用及缴费方式」）归入 registration-fee（注册费标准）——按页面主要性质区分，两者都是国内会议报销必需材料；铁路电子客票和航空运输电子行程单优先归入“交通发票”。支付类截图若未写明用途，须优先按金额、币种、日期和商户与“已有材料”中的收据、发票或费用清单配对（金额一致或接近即视为配对）：注册费材料对应会议注册支付凭证，会员费材料对应会员费支付凭证，明确的机票/车票或交通订单对应交通支付凭证，明确的住宿订单对应住宿支付凭证；携程等平台同时销售机票和酒店，平台名称本身不能区分用途，云服务/AI 订阅商户（如智谱、六六云、OpenAI）对应相应云服务的支付记录。仅当支付截图与任何已有材料都无法配对、且明确来自电商购物订单时，才可归入日常网购商品。同一笔交易的多张购买截图（同商户、同金额）必须归入同一个材料项，不得一张归低值设备截图、另一张归办公用品截图。文件名中的旧标签可能反映历史错误归类，以文本与图片内容为准，不得仅凭文件名词语归入支付凭证。仅返回 JSON 数组，禁止 Markdown 或额外文字。数组元素格式：{"path":"原路径","requirementId":"候选 ID","reason":"不超过30字的判断依据","note":"不超过12字的补充说明（如会议简称、往返合一、改签费等上下文，用于文件名备注；无则空字符串）","documentDate":"YYYY-MM-DD或空字符串","paymentDate":"YYYY-MM-DD或空字符串","issuer":"商户简称或空字符串","amount":"不带货币符号的金额或空字符串","currency":"CNY/USD/SGD/EUR/THB 或空字符串","goodsName":"商品品名或订阅产品名：材料中的实际名称（不超过40字符，如扩展坞、Google AI Pro、ChatGPT Plus；无法识别则空字符串）"}。电子发票的红色监制章若为「上海税务局」，note 填「上海监制」；监制章为其他省市的，note 填对应省市监制（如「浙江监制」）——该信息决定购买截图是否可免。
 
-航空客票、登机凭证、行程单和机票订单如明确列出实际航段，在对应 JSON 对象中加上 flightSegments 数组。每个航段包含 from（出发城市）、to（到达城市）、travelDate（出行日 YYYY-MM-DD）、flightNumber（航班号）。往返按实际方向分别提取。仅填写材料明确显示的信息，开票日、订单日和记账日不能替代出行日。其他材料省略此字段。交通发票如果逐项列出改签费或退改费，可在 rebookingFeeAmount 填写这些项目的含税合计金额（数值，与发票相同币种）。未单列或无法确认含税金额时省略该字段。
+航空客票、登机凭证、行程单和机票订单如明确列出实际航段，在对应 JSON 对象中加上 flightSegments 数组。每个航段包含 from（出发城市）、to（到达城市）、flightNumber（航班号），如明确显示起飞和到达时间则分别填写 departureTime 和 arrivalTime（HH:mm）。只有材料明确显示出行年份、月份和日期时，才填写 travelDate（YYYY-MM-DD）及 travelDateEvidence（逐字复制材料中包含该年份的日期原文）；只有月日或星期时省略 travelDate 和 travelDateEvidence，不得推算年份。往返按实际方向分别提取。仅填写材料明确显示的信息，开票日、订单日和记账日不能替代出行日，不得猜测时间。其他材料省略此字段。交通发票如果逐项列出改签费或退改费，可在 rebookingFeeAmount 填写这些项目的含税合计金额（数值，与发票相同币种）。未单列或无法确认含税金额时省略该字段。
 
 候选材料项：
-${requirements.map((item) => `- ${item.id} | ${item.label} | ${item.hint}`).join("\n")}${contextMaterials.length ? `
-
-已有材料（可用于支付凭证配对）：
-${contextMaterials.map((item) => `- ${item.requirementId} | ${item.name}`).join("\n")}` : ""}
+${requirements.map((item) => `- ${item.id} | ${item.label} | ${item.hint}`).join("\n")}
 
 待归类文件（文件名已脱敏为中性编号，历史命名不代表内容，只依据文本与图片内容判断）：
 ${aiInputs.map((item, index) => `文件：材料-${index + 1}${item.imagePath ? `\n图片附件：${images.findIndex((image) => image.path === item.path) + 1}` : ""}\n文本：${item.text || (item.imagePath ? "（请读取对应图片附件）" : "（无可提取文本，仅按文件名判断）")}`).join("\n\n---\n\n")}`;
@@ -5081,7 +5459,21 @@ ${aiInputs.map((item, index) => `文件：材料-${index + 1}${item.imagePath ? 
                 return aiInputs[idx]?.path ?? '';
             }))) : undefined;
             const forcedRequirementId = source ? forcedClassificationRequirement(source.text, requirementIds) : "";
-            const selectedRequirementId = preferredRequirementId || forcedRequirementId || item.requirementId;
+            let selectedRequirementId = preferredRequirementId || forcedRequirementId || item.requirementId;
+            // 先从当前文件提取字段；第二次只判断用途，不得回写金额等字段。
+            const paymentCandidates = requirements.filter((candidate) => /-payment$/.test(candidate.id));
+            const relatedContext = contextMaterials.filter((entry) => entry.path !== source?.path);
+            if (source && !preferredRequirementId && !forcedRequirementId && /-payment$/.test(selectedRequirementId ?? "") && relatedContext.length && paymentCandidates.length > 1) {
+              const purposePrompt = `只根据当前支付资料与既有材料判断支付用途，返回 JSON：{"requirementId":"候选ID或空字符串"}。不可修改或推测金额。用途不明确时返回空字符串。\n当前资料：${JSON.stringify({ amount: item.amount, currency: item.currency, issuer: item.issuer, reason: item.reason })}\n候选：${JSON.stringify(paymentCandidates)}\n已有材料：${JSON.stringify(relatedContext.map((entry) => ({ name: entry.name, requirementId: entry.requirementId, amount: entry.amount, currency: entry.currency })))}`;
+              try {
+                const purposeRaw = body.backend === "api" ? await callChatModel(apiProvider!, savedApiKey, { model: body.model || apiProvider!.defaultModel, prompt: purposePrompt, maxTokens: 128, temperature: 0, disableThinking: true })
+                  : body.backend === "codex" ? await runBoundCodex(["exec", "--skip-git-repo-check", ...(body.model ? ["-m", body.model] : []), "-c", "model_reasoning_effort=low", "-c", "mcp_servers={}", "-c", "skills.include_instructions=false", purposePrompt], 60_000)
+                  : await runBoundOpencode([...(body.model ? ["-m", body.model] : []), "--", purposePrompt], 60_000);
+                const match = purposeRaw.match(/\{[\s\S]*?\}/);
+                const choice = match ? (JSON.parse(match[0]) as { requirementId?: unknown }).requirementId : undefined;
+                if (typeof choice === "string" && paymentCandidates.some((candidate) => candidate.id === choice)) selectedRequirementId = choice;
+              } catch { /* 使用单文件识别的原始类别；字段保持不变 */ }
+            }
             const label = selectedRequirementId ? labels.get(selectedRequirementId) : undefined;
             if (!source || !selectedRequirementId || !requirementIds.has(selectedRequirementId) || !label) continue;
             const reason = preferredRequirementId ? "用户指定材料项" : forcedRequirementId ? "已按票据强证据自动归类" : (item.reason ?? "AI 自动归类").slice(0, 120);
@@ -5103,7 +5495,7 @@ ${aiInputs.map((item, index) => `文件：材料-${index + 1}${item.imagePath ? 
                 goodsName: (typeof item.goodsName === "string" && item.goodsName) || goodsNameFromText(source.text) || undefined },
             });
             const flightSegments = ["outbound-transport", "return-transport", "transport-invoice", "airfare-invoice", "transport-payment", "airfare-payment"].includes(selectedRequirementId)
-              ? flightSegmentsFromText(source.text) ?? normalizeFlightSegments(item.flightSegments) : undefined;
+              ? flightSegmentsFromText(source.text) ?? normalizeRecognizedFlightSegments(item.flightSegments) : undefined;
             const rebookingFeeAmount = ["transport-invoice", "airfare-invoice"].includes(selectedRequirementId)
               ? invoiceRebookingFeeFromText(source.text) ?? (typeof item.rebookingFeeAmount === "number" && Number.isFinite(item.rebookingFeeAmount) && item.rebookingFeeAmount > 0
                 ? item.rebookingFeeAmount : undefined)
@@ -5129,9 +5521,32 @@ ${aiInputs.map((item, index) => `文件：材料-${index + 1}${item.imagePath ? 
           const inputCount = Math.min(20, new Set(Array.isArray(body.paths) ? body.paths : []).size);
           serverTrace({ level: "info", scope: "classify", event: "started", inputCount });
           try {
-            const assignments = await runAutoClassify(body);
-            serverTrace({ level: "info", scope: "classify", event: "completed", inputCount, processedCount: assignments.length, durationMs: Date.now() - started });
-            return assignments;
+            const paths = [...new Set(body.paths ?? [])].slice(0, 20);
+            if (!paths.length) throw new Error("缺少票据集、材料项或上传文件");
+            const results = await mapSettledWithLimit(paths, 3, async (filePath) => {
+              const fileStarted = Date.now();
+              try {
+                if (body.onlyUnclassified) {
+                  const existing = await withReceiptMetaWrite(async () => {
+                    const doc = await fs.readFile(path.join(root, "data", "receipt-meta.json"), "utf8").then((text) => JSON.parse(text) as { metadata?: Record<string, ReceiptMeta> }).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return { metadata: {} as Record<string, ReceiptMeta> }; throw error; });
+                    return doc.metadata?.[filePath];
+                  });
+                  if (existing?.classifiedRequirementId || existing?.classifiedWorkflowNodeId) return [];
+                }
+                const assignments = await runAutoClassify({ ...body, paths: [filePath] });
+                serverTrace({ level: "debug", scope: "classify", event: "file-completed", inputCount: 1, processedCount: assignments.length, durationMs: Date.now() - fileStarted });
+                return assignments;
+              } catch (error) {
+                serverTrace({ level: "warn", scope: "classify", event: "file-failed", inputCount: 1, durationMs: Date.now() - fileStarted });
+                throw error;
+              }
+            });
+            const assignments = results.flatMap((result) => result.status === "fulfilled" ? result.value : []);
+            const failedCount = results.filter((result) => result.status === "rejected").length;
+            const skippedCount = paths.length - assignments.length - failedCount;
+            if (!assignments.length && failedCount) throw (results.find((result) => result.status === "rejected") as PromiseRejectedResult).reason;
+            serverTrace({ level: failedCount ? "warn" : "info", scope: "classify", event: "completed", inputCount, processedCount: assignments.length, failedCount, concurrencyLimit: 3, durationMs: Date.now() - started });
+            return { assignments, failedCount, skippedCount };
           } catch (error) {
             const message = error instanceof Error ? error.message : "";
             const failureCategory = /缺少票据集|没有可分类/.test(message) ? "missing_input"
@@ -5146,16 +5561,16 @@ ${aiInputs.map((item, index) => `文件：材料-${index + 1}${item.imagePath ? 
         if (body.background) {
           const jobId = `classification-${randomUUID()}`;
           classificationJobs.set(jobId, { state: "running" });
-          void executeClassification().then((assignments) => {
-            classificationJobs.set(jobId, { state: "completed", assignments });
+          void executeClassification().then(({ assignments, failedCount, skippedCount }) => {
+            classificationJobs.set(jobId, { state: "completed", assignments, failedCount, skippedCount });
           }).catch((error) => {
             classificationJobs.set(jobId, { state: "failed", error: error instanceof Error ? error.message : "AI 自动分类失败" });
           });
           sendJson(response, 202, { jobId });
           return;
         }
-        const assignments = await executeClassification();
-        sendJson(response, 200, { assignments });
+        const { assignments, failedCount, skippedCount } = await executeClassification();
+        sendJson(response, 200, { assignments, failedCount, skippedCount });
       } catch (error) {
         sendJson(response, 500, { error: error instanceof Error ? error.message : "AI 自动分类失败" });
       }
@@ -5234,7 +5649,7 @@ ${aiInputs.map((item, index) => `文件：材料-${index + 1}${item.imagePath ? 
         if (body.background) {
           const jobId = `traffic-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
           trafficNoteJobs.set(jobId, { state: "running" });
-          void generateTrafficNote(body).then(() => trafficNoteJobs.set(jobId, { state: "completed" })).catch((error) => trafficNoteJobs.set(jobId, { state: "failed", error: error instanceof Error ? error.message : "AI 编写失败" }));
+          void generateTrafficNote(body).then(() => { trafficNoteJobs.set(jobId, { state: "completed" }); serverTrace({ level: "info", scope: "notes", event: "traffic-completed" }); }).catch((error) => { trafficNoteJobs.set(jobId, { state: "failed", error: error instanceof Error ? error.message : "AI 编写失败" }); serverTrace({ level: "error", scope: "notes", event: "traffic-failed" }); });
           sendJson(response, 202, { jobId });
           return;
         }
@@ -5254,7 +5669,7 @@ ${aiInputs.map((item, index) => `文件：材料-${index + 1}${item.imagePath ? 
         if (body.background) {
           const jobId = `rebooking-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
           trafficNoteJobs.set(jobId, { state: "running" });
-          void generateRebookingNote(body).then(() => trafficNoteJobs.set(jobId, { state: "completed" })).catch((error) => trafficNoteJobs.set(jobId, { state: "failed", error: error instanceof Error ? error.message : "AI 编写失败" }));
+          void generateRebookingNote(body).then(() => { trafficNoteJobs.set(jobId, { state: "completed" }); serverTrace({ level: "info", scope: "notes", event: "rebooking-completed" }); }).catch((error) => { trafficNoteJobs.set(jobId, { state: "failed", error: error instanceof Error ? error.message : "AI 编写失败" }); serverTrace({ level: "error", scope: "notes", event: "rebooking-failed" }); });
           sendJson(response, 202, { jobId });
           return;
         }
@@ -5755,7 +6170,7 @@ async function runBackendTestStages(
           title: `${String(source.title ?? baseName)}${typeSuffix}`,
           folder: toPosix(path.relative(root, targetDir)),
           status: body.archive ? "archived" : "active",
-          createdAt: today,
+          createdAt: source.createdAt || today,
           submittedAt: body.archive ? undefined : source.submittedAt,
           archivedAt: body.archive ? new Date().toISOString() : undefined,
           lastArchiveRestore: undefined,
@@ -5961,7 +6376,7 @@ async function runBackendTestStages(
           let restoreIndex = 2;
           while (existsSync(restoreTarget)) { restoreTarget = path.join(restoreBase, `${path.basename(folder)}-${restoreIndex}`); restoreIndex += 1; }
           await fs.mkdir(restoreBase, { recursive: true });
-          await fs.rename(path.join(root, folder), restoreTarget);
+          await moveMaterialFolder(root, path.join(root, folder), restoreTarget);
           const newFolderRel = toPosix(path.relative(root, restoreTarget));
           try {
             await withReceiptMetaWrite(async () => {
@@ -6005,7 +6420,7 @@ async function runBackendTestStages(
           let restoreIndex = 2;
           while (existsSync(restoreTarget)) { restoreTarget = path.join(restoreBase, `${path.basename(folder)}-${restoreIndex}`); restoreIndex += 1; }
           await fs.mkdir(restoreBase, { recursive: true });
-          await fs.rename(path.join(root, folder), restoreTarget);
+          await moveMaterialFolder(root, path.join(root, folder), restoreTarget);
           const restoreRel = path.relative(root, restoreTarget).split(path.sep).join("/");
           const restoredAt = new Date().toISOString();
           if (archivedModel && archivedEntry) {
@@ -6016,7 +6431,7 @@ async function runBackendTestStages(
             try {
               await writeFormalModel(root, archivedModel);
             } catch (error) {
-              await fs.rename(restoreTarget, path.join(root, folder));
+              await moveMaterialFolder(root, restoreTarget, path.join(root, folder));
               throw error;
             }
             await syncArchivedLineSnapshot(root, archivedEntry);
@@ -6052,7 +6467,7 @@ async function runBackendTestStages(
         const sourceExists = existsSync(source);
         if (sourceExists) {
           await fs.mkdir(targetBase, { recursive: true });
-          await fs.rename(source, target);
+          await moveMaterialFolder(root, source, target);
         } else if (postedOnly) {
           sendJson(response, 404, { error: "票据集材料目录不存在，请刷新后重试" });
           return;
@@ -6069,13 +6484,14 @@ async function runBackendTestStages(
             }
             if (model && line) {
               line.folder = newFolderRel;
+              line.archivedFromStatus = line.status === "submitted" ? "submitted" : "active";
               line.status = "archived";
               line.archivedAt = archivedAt;
               await writeFormalModel(root, model);
               archiveSnapshot = line;
             }
           } catch (error) {
-            if (sourceExists) await fs.rename(target, source);
+            if (sourceExists) await moveMaterialFolder(root, target, source);
             throw error;
           }
         }
@@ -6269,7 +6685,7 @@ async function runBackendTestStages(
     next();
   };
 
-  const workspaceAdditionalRoutes = new Set(["/api/school-runtime", "/api/template", "/api/invoice-queue-status", "/api/invoice-queue-clean", "/api/labor", "/api/labor/roster", "/api/labor/generate", "/api/labor/confirm", "/api/labor/settings", "/api/printers", "/api/print-settings", "/api/print-log", "/api/print-confirm", "/api/print", "/api/download-selected", "/api/log-settings", "/api/log-history", "/api/log-history-export", "/api/diagnostics", "/api/split-line", "/api/ai-models", "/api/ai-backend-test", "/api/ai-backend-test-stream", "/api/ai-traffic-note", "/api/ai-rebooking-note", "/api/ai-traffic-note-status", "/api/traffic-note-document"]);
+  const workspaceAdditionalRoutes = new Set(["/api/client-log", "/api/school-runtime", "/api/template", "/api/invoice-queue-status", "/api/invoice-queue-clean", "/api/labor", "/api/labor/roster", "/api/labor/generate", "/api/labor/confirm", "/api/labor/settings", "/api/printers", "/api/print-settings", "/api/print-log", "/api/print-confirm", "/api/print", "/api/download-selected", "/api/log-settings", "/api/log-history", "/api/log-history-export", "/api/diagnostics", "/api/split-line", "/api/ai-models", "/api/ai-backend-test", "/api/ai-backend-test-stream", "/api/ai-traffic-note", "/api/ai-rebooking-note", "/api/ai-traffic-note-status", "/api/traffic-note-document", "/api/research-note-plan", "/api/research-note-generate"]);
   const handler = (request: IncomingMessage, response: ServerResponse, next: () => void) => {
     const pathname = new URL(request.url ?? "/", "http://localhost").pathname;
     if (experimentalWorkspace && !workspaceAdditionalRoutes.has(pathname) && !["/api/receipt-lines", "/api/receipt-meta", "/api/model-state", "/api/materials", "/api/import", "/api/settings", "/api/ai-settings", "/api/ai-backend-status", "/api/ai-api-key", "/api/user-credential-status", "/api/user-credentials", "/api/user-signature", "/api/user-profiles", "/api/membership-document", "/api/manual-classification", "/api/auto-classify", "/api/auto-classify-status", "/api/normalize-line", "/api/verify-school-sso", "/api/browser-runtime", "/api/browser-runtime/scan", "/api/browser-runtime/pick", "/api/browser-runtime/install", "/api/reveal", "/api/delete-material", "/api/material-download", "/api/preview", "/api/budgets", "/api/budgets-refresh", "/api/budgets-refresh-status", "/api/df", "/api/df/month", "/api/df/settings", "/api/df/confirm-quarter", "/api/df-refresh", "/api/df-refresh-status", "/api/move-line", "/api/ask-ai", "/api/evidence-search", "/api/evidence-link", "/api/exchange-rates/refresh", "/api/treasury-status", "/api/treasury-poll", "/api/bill-open", "/api/elab-hc-sync", "/api/elab-hc-plan", "/api/elab-hc-submit", "/api/elab-hc-status", "/api/elab-hc-stop", "/api/elab-csf-plan", "/api/elab-csf-submit", "/api/elab-csf-status", "/api/elab-csf-stop", "/api/online-submit-plan", "/api/online-submit", "/api/online-submit-status", "/api/online-submit-stop", "/api/online-submit-decide", "/api/draft-check"].includes(pathname) && !pathname.startsWith("/materials/")) {
@@ -6277,6 +6693,12 @@ async function runBackendTestStages(
       return;
     }
     return workspaceDiagnostics.track(request, response, pathname, async () => {
+      const operation = businessOperation(request.method, pathname);
+      if (operation) {
+        const started = Date.now();
+        response.once("finish", () => serverTrace({ level: response.statusCode >= 500 ? "error" : response.statusCode >= 400 ? "warn" : "info", scope: operation[2], event: operation[3], status: response.statusCode, failureCategory: businessFailureCategory(response.statusCode), durationMs: Date.now() - started }));
+        response.once("close", () => { if (!response.writableFinished) serverTrace({ level: "error", scope: operation[2], event: operation[3], durationMs: Date.now() - started }); });
+      }
       try {
         // 迁移后旧窗口不得继续通过未绑定用户的旧接口写入原库。
         if (!experimentalWorkspace && (pathname.startsWith("/api/") || pathname.startsWith("/materials/")) && await createWorkspaceRegistryStore(root).read()) {

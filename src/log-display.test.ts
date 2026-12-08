@@ -1,8 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { displayLog } from "./log-display";
-import { diagnosticEvents, diagnosticRoutes } from "./trace";
+import { diagnosticEvent, diagnosticEvents, diagnosticRoutes } from "./trace";
 
 describe("日志摘要", () => {
+  it("识别汇总展示并导出有限的性能计数，不包含文件和票据内容", () => {
+    const entry = { t: 1700000000000, level: "info", scope: "classify", event: "completed", inputCount: 3, processedCount: 2, failedCount: 1, concurrencyLimit: 3, durationMs: 6000, path: "private.png" };
+    expect(displayLog(JSON.stringify(entry)).message).toContain("失败 1 份 · 并发上限 3");
+    const safe = diagnosticEvent(entry)!;
+    expect(safe).toMatchObject({ inputCount: 3, processedCount: 2, failedCount: 1, concurrencyLimit: 3, durationMs: 6000 });
+    expect(safe).not.toHaveProperty("path");
+  });
   it("把请求转换成可读信息，并保留关联号用于查询", () => {
     const id = "2f0f3f34-1234-4567-8123-123456789abc";
     const result = displayLog(JSON.stringify({ t: 1700000000000, level: "info", scope: "api", event: "PUT /api/model-state", status: 200, durationMs: 18, operationId: id }));
@@ -32,6 +39,13 @@ describe("日志摘要", () => {
     expect(line("online-submit", "withdrawn")).toBe("线上递交已撤回");
     expect(line("api", "POST /api/elab-csf-submit")).toBe("提交软件报账");
     expect(displayLog(JSON.stringify({ scope: "meta", event: "merged-put", detail: "server=10 incoming=9 merged=12" })).message).toBe("合并材料信息 · 服务器已有 10 条，本次提交 9 条，合并后 12 条");
+  });
+  it("区分业务成功、请求失败和后台任务开始", () => {
+    const line = (status: number) => displayLog(JSON.stringify({ scope: "df", event: "month-save", status })).message;
+    expect(line(200)).toContain("保存工资数据完成");
+    expect(line(400)).toContain("保存工资数据失败");
+    expect(displayLog(JSON.stringify({ scope: "budget", event: "refresh", status: 202 })).message).toContain("刷新经费预算已开始");
+    expect(displayLog(JSON.stringify({ scope: "budget", event: "refresh-failed", level: "error" })).message).toBe("经费预算刷新失败");
   });
   it("所有反馈事件和接口都有可读名称，新增事件不得退回内部代码", () => {
     for (const [scope, events] of Object.entries(diagnosticEvents)) for (const event of events) {

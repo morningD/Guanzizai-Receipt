@@ -6,6 +6,7 @@ import path from "node:path";
 import { context, SeverityNumber } from "@opentelemetry/api";
 import { LoggerProvider, type LogRecordProcessor } from "@opentelemetry/sdk-logs";
 import { defaultDeveloperLogSettings, developerLogLevels, parseDeveloperLogSettings, type DeveloperLogSettings } from "../src/log-settings";
+import { businessOperation, businessOperationForEvent } from "../src/business-log";
 import { version } from "../package.json";
 import { diagnosticEvent, diagnosticHeader, diagnosticLimit, isDiagnosticRoute, isRoutineModelRequest, type DiagnosticEvent, type TraceEntry } from "../src/trace";
 import { beginLocalSpan, currentSpanIds, withLocalSpan, type LocalSpanName } from "./telemetry";
@@ -70,8 +71,10 @@ export function createDiagnostics(root: string, maxBytes = 512 * 1024, developer
             const { scope, event: name, level, status, durationMs, exitCode, detail, task } = input;
             const local = {
               t, scope, event: name, level, operationId, ...spanIds, status, durationMs, exitCode,
-              ...(scope === "classify" ? { inputCount: event?.inputCount, processedCount: event?.processedCount, failureCategory: event?.failureCategory } : {}),
+              ...(scope === "classify" ? { inputCount: event?.inputCount, processedCount: event?.processedCount, failedCount: event?.failedCount, concurrencyLimit: event?.concurrencyLimit, failureCategory: event?.failureCategory } : {}),
               ...(scope === "matching" ? { addedCount: event?.addedCount, removedCount: event?.removedCount } : {}),
+              ...(scope === "receipt-lines" && name === "added" ? { addedCount: event?.addedCount } : {}),
+              ...(businessOperationForEvent(scope, name) ? { failureCategory: event?.failureCategory } : {}),
               ...(scope === "print" && name === "dnssd.resolve" ? { discoveryResult: input.discoveryResult } : {}),
               detail: detailEvents.has(`${scope}.${name}`) ? detail?.slice(0, 300) : undefined,
               task: task && taskLabels.has(task) ? task : undefined,
@@ -100,6 +103,8 @@ export function createDiagnostics(root: string, maxBytes = 512 * 1024, developer
         ...(typeof a.task === "string" ? { task: a.task } : {}),
         ...(typeof a.inputCount === "number" ? { inputCount: a.inputCount } : {}),
         ...(typeof a.processedCount === "number" ? { processedCount: a.processedCount } : {}),
+        ...(typeof a.failedCount === "number" ? { failedCount: a.failedCount } : {}),
+        ...(typeof a.concurrencyLimit === "number" ? { concurrencyLimit: a.concurrencyLimit } : {}),
         ...(typeof a.addedCount === "number" ? { addedCount: a.addedCount } : {}),
         ...(typeof a.removedCount === "number" ? { removedCount: a.removedCount } : {}),
         ...(typeof a.failureCategory === "string" ? { failureCategory: a.failureCategory } : {}),
@@ -116,7 +121,7 @@ export function createDiagnostics(root: string, maxBytes = 512 * 1024, developer
   const severities = { debug: SeverityNumber.DEBUG, info: SeverityNumber.INFO, warn: SeverityNumber.WARN, error: SeverityNumber.ERROR } as const;
 
   function record(input: TraceInput) {
-    const { scope, event, level, status, durationMs, exitCode, inputCount, processedCount, addedCount, removedCount, failureCategory, detail, task } = input;
+    const { scope, event, level, status, durationMs, exitCode, inputCount, processedCount, failedCount, concurrencyLimit, addedCount, removedCount, failureCategory, detail, task } = input;
     const discoveryResult = scope === "print" && event === "dnssd.resolve" && input.discoveryResult && ["resolved", "timeout", "invalid_address", "unavailable"].includes(input.discoveryResult) ? input.discoveryResult : undefined;
     const spanIds = currentSpanIds();
     const explicitId = input.scope === "data-library" && typeof input.operationId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(input.operationId) ? input.operationId : undefined;
@@ -125,7 +130,7 @@ export function createDiagnostics(root: string, maxBytes = 512 * 1024, developer
       logger.emit({
         eventName: `${scope}.${event}`, severityText: level.toUpperCase(), severityNumber: severities[level], body: `${scope}.${event}`,
         attributes: {
-          scope, event, level, status, durationMs, exitCode, inputCount, processedCount, addedCount, removedCount, failureCategory, discoveryResult, operationId,
+          scope, event, level, status, durationMs, exitCode, inputCount, processedCount, failedCount, concurrencyLimit, addedCount, removedCount, failureCategory, discoveryResult, operationId,
           parentSpanId: "parentSpanId" in spanIds ? spanIds.parentSpanId : undefined,
           detail: detailEvents.has(`${scope}.${event}`) ? detail?.slice(0, 300) : undefined,
           task: task && taskLabels.has(task) ? task : undefined,
@@ -159,8 +164,8 @@ export function createDiagnostics(root: string, maxBytes = 512 * 1024, developer
   function track<T>(request: IncomingMessage, response: ServerResponse, pathname: string, run: () => T): T {
     const diagnosticRoute = isDiagnosticRoute(pathname);
     const localApi = developerMode && /^\/api\/[a-z-]+$/.test(pathname)
-      && pathname !== "/api/diagnostics" && pathname !== "/api/log-settings" && !pathname.startsWith("/api/log-history");
-    if (!diagnosticRoute && !localApi) return run();
+      && pathname !== "/api/diagnostics" && pathname !== "/api/log-settings" && pathname !== "/api/client-log" && !pathname.startsWith("/api/log-history");
+    if (!diagnosticRoute && !localApi && !businessOperation(request.method, pathname)) return run();
     const started = Date.now();
     const id = randomUUID();
     response.setHeader(diagnosticHeader, id);

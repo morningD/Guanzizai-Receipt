@@ -15,24 +15,42 @@ export function normalizeFlightSegments(value: unknown): FlightSegment[] | undef
   if (!Array.isArray(value)) return;
   const segments = value.slice(0, 8).flatMap((entry) => {
     if (!entry || typeof entry !== "object") return [];
-    const { from: rawFrom, to: rawTo, travelDate: rawDate, flightNumber: rawFlight } = entry;
+    const { from: rawFrom, to: rawTo, travelDate: rawDate, flightNumber: rawFlight, departureTime: rawDeparture, arrivalTime: rawArrival } = entry;
     const from = city(rawFrom);
     const to = city(rawTo);
     const travelDate = validPaymentDate(rawDate);
     const flightNumber = flight(rawFlight);
     const route = from && to && from !== to ? { from, to } : {};
-    return (from && to && from !== to) || (travelDate && flightNumber) ? [{ ...route, travelDate, flightNumber }] : [];
+    const time = (v: unknown) => typeof v === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(v) ? v : undefined;
+    const departureTime = time(rawDeparture), arrivalTime = time(rawArrival);
+    return (from && to && from !== to) || (travelDate && flightNumber) ? [{ ...route, travelDate, flightNumber, departureTime, arrivalTime }] : [];
   });
   return segments.length ? segments : undefined;
+}
+
+/** 视觉识别的完整日期必须附材料中包含年份的原文依据。 */
+export function normalizeRecognizedFlightSegments(value: unknown): FlightSegment[] | undefined {
+  if (!Array.isArray(value)) return;
+  const checked = value.map((item) => {
+    if (!item || typeof item !== "object") return item;
+    const entry = item as Record<string, unknown>;
+    const date = validPaymentDate(entry.travelDate);
+    const evidence = typeof entry.travelDateEvidence === "string" ? entry.travelDateEvidence.normalize("NFKC") : "";
+    const year = date?.slice(0, 4);
+    return { ...entry, travelDate: year && new RegExp(`(?:^|\\D)${year}(?:\\D|$)`).test(evidence) ? date : undefined };
+  });
+  return normalizeFlightSegments(checked);
 }
 
 /** 从有「自」「至」和航班栏的电子客票提取出行日，忽略填开日期。 */
 export function flightSegmentsFromText(text: string) {
   const normalized = text.normalize("NFKC");
-  if (!normalized.includes("航班号")) return;
+  const agencyRows = [...normalized.matchAll(/(\d{4})[\/.-](\d{1,2})[\/.-](\d{1,2})\s+([\p{Script=Han}]{2,10})\s*[-—→]\s*([\p{Script=Han}]{2,10})\s+([A-Z0-9]{2}\d{1,4}[A-Z]?)\b/gu)];
+  const agencySegments = agencyRows.map(([, year, month, day, from, to, flightNumber]) =>
+    ({ from, to, flightNumber, travelDate: `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}` }));
   const rows = [...normalized.matchAll(/^\s*自:\s*([\p{Script=Han}]{2,12})\s+[^\n]*?\b([A-Z0-9]{2}\d{1,4}[A-Z]?)\s+[^\n]*?(\d{4})年(\d{1,2})月(\d{1,2})日[^\n]*\n(?:[^\S\n]*\n)*[^\S\n]*至:\s*([\p{Script=Han}]{2,12})/gmu)];
-  return normalizeFlightSegments(rows.map(([, from, flightNumber, year, month, date, to]) =>
-    ({ from, to, flightNumber, travelDate: `${year}-${month.padStart(2, "0")}-${date.padStart(2, "0")}` })));
+  return normalizeFlightSegments([...agencySegments, ...rows.map(([, from, flightNumber, year, month, date, to]) =>
+    ({ from, to, flightNumber, travelDate: `${year}-${month.padStart(2, "0")}-${date.padStart(2, "0")}` }))]);
 }
 
 /** 2 为同航班同出行日，1 为同方向且无航班或日期冲突。 */

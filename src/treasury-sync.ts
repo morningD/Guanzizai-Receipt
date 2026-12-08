@@ -145,6 +145,7 @@ export function mergeTreasurySnapshot(line: ExpenseLine, snapshot: ExpenseLine, 
     title: snapshot.title ?? line.title,
     submittedAt: line.treasuryBillNo ? line.submittedAt ?? snapshot.submittedAt : snapshot.submittedAt ?? line.submittedAt,
     archivedAt: snapshot.status === "archived" ? snapshot.archivedAt ?? line.archivedAt : undefined,
+    archivedFromStatus: snapshot.status === "archived" ? snapshot.archivedFromStatus ?? line.archivedFromStatus : undefined,
     lastArchiveRestore: snapshot.lastArchiveRestore ?? line.lastArchiveRestore,
     folder,
     treasuryBillNo: snapshot.treasuryBillNo ?? line.treasuryBillNo,
@@ -164,7 +165,7 @@ export function mergeTreasurySnapshot(line: ExpenseLine, snapshot: ExpenseLine, 
     const previous = previousByNo.get(bill.billNo);
     return previous && billFields.every((key) => previous[key] === bill[key]);
   });
-  const fields = ["status", "title", "submittedAt", "archivedAt", "folder", "treasuryBillNo", "treasuryStatus", "treasuryStatusAt", "treasuryVoucherNo", "treasuryPostedAt", "treasuryAmountCny"] as const;
+  const fields = ["status", "title", "submittedAt", "archivedAt", "archivedFromStatus", "folder", "treasuryBillNo", "treasuryStatus", "treasuryStatusAt", "treasuryVoucherNo", "treasuryPostedAt", "treasuryAmountCny"] as const;
   const sameNumbers = JSON.stringify(lineBillNos(line)) === JSON.stringify(lineBillNos(next));
   const sameRestore = line.lastArchiveRestore?.restoredAt === next.lastArchiveRestore?.restoredAt
     && line.lastArchiveRestore?.archivedAt === next.lastArchiveRestore?.archivedAt;
@@ -205,7 +206,7 @@ export function canArchivePostedLine(line: ExpenseLine) {
 }
 
 export function restoreArchiveDestination(line: ExpenseLine) {
-  return lineBillNos(line).length || line.treasuryBills?.length ? "submitted" : "active";
+  return line.archivedFromStatus ?? (lineBillNos(line).length || line.treasuryBills?.length ? "submitted" : "active");
 }
 
 export function isArchiveLocked(line: ExpenseLine) {

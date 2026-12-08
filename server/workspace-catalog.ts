@@ -14,6 +14,7 @@ import { resolveSharedAiOwner } from "./workspace-sharing";
 import { prepareDeviceAi } from "./workspace-ai-device";
 import { deleteWorkspace } from "./workspace-deletion";
 import { findRecoverableWorkspaces, restoreWorkspace } from "./workspace-recovery";
+import { workspaceBusinessEvents } from "../src/business-log";
 
 type ProfileLabel = { id: string; label: string; avatar: string; aliasName: string };
 
@@ -33,7 +34,7 @@ async function readLabels(root: string): Promise<ProfileLabel[]> {
 }
 
 /** 管理目录，不提供用户鉴权；首次指定旧库归属必须由调用方明确确认。 */
-export function createWorkspaceCatalog(baseRoot: string, credentialOverride?: ReturnType<typeof createCredentialStore>, cliSources: { codex: string; opencode: string; opencodeDatabase?: string; opencodeConfig?: string } = { codex: path.join(homedir(), ".codex", "auth.json"), opencode: path.join(homedir(), ".local", "share", "opencode", "auth.json"), opencodeDatabase: path.join(homedir(), ".local", "share", "opencode", "opencode.db"), opencodeConfig: path.join(homedir(), ".config", "opencode") }, trashOverride?: (target: string) => Promise<void>) {
+export function createWorkspaceCatalog(baseRoot: string, credentialOverride?: ReturnType<typeof createCredentialStore>, cliSources: { codex: string; opencode: string; opencodeDatabase?: string; opencodeConfig?: string } = { codex: path.join(homedir(), ".codex", "auth.json"), opencode: path.join(homedir(), ".local", "share", "opencode", "auth.json"), opencodeDatabase: path.join(homedir(), ".local", "share", "opencode", "opencode.db"), opencodeConfig: path.join(homedir(), ".config", "opencode") }, trashOverride?: (target: string) => Promise<void>, onEvent?: (event: string, status: number) => void) {
   const credentials = credentialOverride ?? createCredentialStore(baseRoot, schoolCodeRoot);
   const registry = createWorkspaceRegistryStore(baseRoot);
   const sharing = createWorkspaceSharingStore(baseRoot);
@@ -66,6 +67,10 @@ export function createWorkspaceCatalog(baseRoot: string, credentialOverride?: Re
         if (Buffer.byteLength(raw) > 16_384) { send(response, 413, { error: "请求过大" }); return; }
       }
       const body: unknown = JSON.parse(raw);
+      const action = body && typeof body === "object" && "action" in body ? body.action : "register";
+      if (typeof action === "string" && workspaceBusinessEvents.some(([event]) => event === action)) {
+        response.once("finish", () => { try { onEvent?.(action, response.statusCode); } catch { /* 日志不影响业务 */ } });
+      }
       if (!body || typeof body !== "object" || !("profileId" in body) || typeof body.profileId !== "string" || !(validProfileId(body.profileId) || ("action" in body && body.action === "set-ai-sharing" && body.profileId === "legacy"))) { send(response, 400, { error: "用户标识无效" }); return; }
       const document = await registry.read();
       if ("action" in body && body.action === "restore-user") {

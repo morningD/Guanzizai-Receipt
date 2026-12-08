@@ -36,7 +36,7 @@ const { createLocalMaterialsMiddleware, diagnostics, deviceDiagnostics } = await
 const { createWorkspaceCatalog } = await import("./workspace-catalog");
 const { createWorkspaceDispatcher } = await import("./workspace-dispatch");
 const serveApi = createLocalMaterialsMiddleware();
-const workspaceCatalog = createWorkspaceCatalog(dataRoot);
+const workspaceCatalog = createWorkspaceCatalog(dataRoot, undefined, undefined, undefined, (event, status) => deviceDiagnostics.record({ level: status >= 500 ? "error" : status >= 400 ? "warn" : "info", scope: "workspace", event, status }));
 const workspaceDispatch = createWorkspaceDispatcher(dataRoot);
 const update = createAppUpdateHandler(pairedInstall ? { installRoot, dataRoot } : {}, (event) => deviceDiagnostics.record({ level: event === "check-failed" ? "error" : "info", scope: "update", event }));
 const dataLibrary = pairedInstall && installRoot && process.env.RECEIPT_DATA_LIBRARY === "1"

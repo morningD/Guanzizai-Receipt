@@ -62,9 +62,9 @@ export const DOMESTIC_CONFERENCE_REQUIREMENTS: Requirement[] = requirementsFor("
 export const DOMESTIC_TRIP_REQUIREMENTS: Requirement[] = requirementsFor("国内差旅");
 
 export const DAILY_REQUIREMENTS: Requirement[] = [
-  requirement("chatgpt-receipt", "ChatGPT Pro 收据", "识别到该订阅后，需与支付记录成对", ["ChatGPT-Pro_收据", "ChatGPT Pro 收据"], true),
-  requirement("chatgpt-payment", "ChatGPT Pro 支付记录", "识别到该订阅后，需与收据成对", ["ChatGPT-Pro_支付记录", "ChatGPT Pro 支付记录"], true),
-  requirement("chatgpt-fee-schedule", "ChatGPT Pro 费用清单", "套餐价格或订阅费用截图", ["ChatGPT-Pro_套餐价格截图", "套餐价格截图", "ChatGPT Pro 套餐价格截图"], true),
+  requirement("chatgpt-receipt", "AI 订阅收据", "适用于各服务商的订阅收据，需与支付记录成对", ["ChatGPT-Pro_收据", "ChatGPT Pro 收据"], true),
+  requirement("chatgpt-payment", "AI 订阅支付记录", "适用于各服务商的订阅支付记录，需与收据成对", ["ChatGPT-Pro_支付记录", "ChatGPT Pro 支付记录"], true),
+  requirement("chatgpt-fee-schedule", "AI 订阅费用清单", "对应服务项目的套餐价格或订阅费用截图", ["ChatGPT-Pro_套餐价格截图", "套餐价格截图", "ChatGPT Pro 套餐价格截图"], true),
   requirement("cloud-invoice", "六六云账单", "识别到该云服务后，需与支付记录成对", ["六六云_韩国云服务_账单", "六六云账单"], true),
   requirement("cloud-payment", "六六云支付记录", "识别到该云服务后，需与账单成对", ["六六云_韩国云服务_支付记录", "六六云支付记录"], true),
   requirement("cloud-fee-schedule", "云服务费用清单", "产品页面或服务价格截图", ["六六云_韩国云服务_产品页面截图", "产品页面截图"], true),
@@ -161,7 +161,7 @@ export const DOMESTIC_CONFERENCE_GROUPS: RequirementGroup[] = groupsFor("国内�
 export const DOMESTIC_TRIP_GROUPS: RequirementGroup[] = groupsFor("国内差旅");
 
 /** 日常工作流快照版本：拆组/加节点时 +1，存量票据集按 upgradeLegacyLineRequirements 自动对齐。 */
-export const DAILY_WORKFLOW_VERSION = 4;
+export const DAILY_WORKFLOW_VERSION = 5;
 
 export const DAILY_REQUIREMENT_GROUPS: RequirementGroup[] = [
   {

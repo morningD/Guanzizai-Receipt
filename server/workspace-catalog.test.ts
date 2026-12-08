@@ -18,7 +18,8 @@ it("删除须确认，回收站放回后可恢复用户及旧地址", async () =
   await mkdir(path.join(target, ".guanzizai/user-profiles"), { recursive: true });
   await writeFile(path.join(target, ".guanzizai/user-profiles/profiles.json"), JSON.stringify([{ id: "user-other", profile: { chineseName: "虚构用户" } }]));
   const trash = path.join(root, "synthetic-trash");
-  const catalog = createWorkspaceCatalog(root, undefined, undefined, (file) => rename(file, trash));
+  const events: Array<{ event: string; status: number }> = [];
+  const catalog = createWorkspaceCatalog(root, undefined, undefined, (file) => rename(file, trash), (event, status) => events.push({ event, status }));
   const dispatch = createWorkspaceDispatcher(root);
   const server = createServer((req, res) => { if (req.url === "/api/workspaces") void catalog(req, res); else void dispatch(req, res, () => res.writeHead(404).end()); });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -34,6 +35,8 @@ it("删除须确认，回收站放回后可恢复用户及旧地址", async () =
     expect(before.recoverable).toEqual([{ id: "user-other", alias: "other", label: "虚构用户" }]);
     expect((await post({ action: "restore-user", profileId: "user-other" })).status).toBe(200);
     expect((await (await fetch(`${origin}/api/workspaces`)).json()).profiles.find((item: { id: string }) => item.id === "user-other").alias).toBe("other");
+    expect(events).toEqual([{ event: "delete-user", status: 400 }, { event: "delete-user", status: 200 }, { event: "restore-user", status: 200 }]);
+    expect(JSON.stringify(events)).not.toContain("user-other");
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     await rm(root, { recursive: true, force: true });

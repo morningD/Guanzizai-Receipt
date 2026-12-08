@@ -215,8 +215,55 @@ async def nav_to_add_form(st, page, username: str, password: str):
 
 
 async def set_jfly(st, body, card: str):
-    """选经费卡：fill 触发原生 tianxiejfb() 联动（JFLY 自动成『卡号:0.00;』格式，勿直写覆盖）。"""
-    await st.fill_js(body, "#dgjfbxz", card)
+    """优先选下拉项；不在列表时走页面的经费卡输入与失焦校验。"""
+    in_list = await body.evaluate("card => [...(document.querySelector('#dgjfbxz')?.options || [])].some(option => option.value === card)", card)
+    if in_list:
+        await st.fill_js(body, "#dgjfbxz", card)
+    else:
+        await st.fill_js(body, "#JFLYJF", card)
+        await body.locator("#JFLYJF").dispatch_event("blur")
+    values = await body.evaluate("() => ({card: document.querySelector('#JFLYJF')?.value || '', jfly: document.querySelector('#JFLY')?.value || ''})")
+    if values["card"] != card or not values["jfly"].startswith(card + ":"):
+        raise RuntimeError("经费卡未通过 eLab 输入校验，请核对卡号和权限")
+    return in_list
+
+
+async def open_saved_hc_draft(st, page, bill_no):
+    """从列表原生编辑入口取得校验参数，并进入嵌套编辑表单。"""
+    container = next((frame for frame in page.frames if frame.name == "BodyFrame"), None)
+    if container is None:
+        raise RuntimeError("eLab 列表框架不存在")
+    await container.evaluate("() => location.href = '/zcgl/bzgl/bzd/ListPage.jsp?zclx=PLHC&role=ptyh&sumZclx=HC&fromzclx=XM&sqjsbh=03110'")
+    container = await st.body("location.pathname.endsWith('/ListPage.jsp') && typeof editRecord === 'function'", timeout=30)
+    edit_url = await container.evaluate("""billNo => {
+      const rows = [...document.querySelectorAll('tr')].filter(row => [...row.querySelectorAll('a')].some(a => a.textContent.trim() === billNo));
+      if (rows.length !== 1 || !rows[0].innerText.includes('填写中')) return '';
+      const box = rows[0].querySelector('input[type=checkbox]');
+      if (!box) return '';
+      document.querySelectorAll('input[type=checkbox]').forEach(input => { input.checked = false; });
+      box.checked = true;
+      let url = ''; const original = window.showModalDialog;
+      try { window.showModalDialog = value => { url = value; }; editRecord(); }
+      finally { window.showModalDialog = original; }
+      return url;
+    }""", bill_no)
+    if not edit_url:
+        raise RuntimeError(f"未找到唯一的填写中草稿 {bill_no}，请先核对状态")
+    await container.evaluate("url => location.href = url", edit_url)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        for frame in page.frames:
+            if "/zcgl/bzgl/bzd/bzdxx_EditPage.jsp" not in frame.url:
+                continue
+            try:
+                ready = await frame.evaluate("bill => document.readyState === 'complete' && document.querySelector('#BZDBH')?.value === bill && document.querySelector('#zclxbh')?.value === 'PLHC' && !!document.querySelector('#btnPutAuditing') && typeof myaudit === 'function'", bill_no)
+                if ready:
+                    return frame
+            except Exception:
+                pass
+        await asyncio.sleep(0.4)
+    await st.dump("renav_timeout")
+    raise RuntimeError("eLab 草稿编辑表单未就绪")
 
 
 APPROVE_OPINION = "本人承诺本报账单所购材料、易耗品、低值品等，均用于本校教学、科研及行政活动，所发生的经济业务均真实有效，且网上提交审核的内容与实际一致。"
@@ -449,8 +496,8 @@ async def main() -> int:
 
             # ⑥ 填表头：经费来源（必填）+ 合同盖章部门 + 备注
             if jfly:
-                await set_jfly(st, body, jfly)
-                log(f"经费来源: {jfly}")
+                selected_from_list = await set_jfly(st, body, jfly)
+                log(f"经费来源: {jfly}（{'下拉选择' if selected_from_list else '手动输入校验'}）")
             if CFG.get("byzd30"):
                 await st.fill_js(body, "#BYZD30", CFG["byzd30"])
             if CFG.get("bz"):
@@ -477,7 +524,9 @@ async def main() -> int:
 
             # ⑦b 填值读回断言（老系统表单必须 live CDP 确认，dump HTML 看不到 property）
             body = await st.body("typeof check1 === 'function'", timeout=10)
-            checks = [("#dgjfbxz", jfly), ("#JFLYJF", jfly)] if jfly else []
+            checks = [("#JFLYJF", jfly)] if jfly else []
+            if jfly and selected_from_list:
+                checks.append(("#dgjfbxz", jfly))
             for i, bill in enumerate(bills):
                 checks += [(f"#HC_MC_{i}", bill["name"]), (f"#HC_DJ_{i}", str(bill["dj"])), (f"#HC_SL_{i}", str(bill.get("sl", "1")))]
                 if bill.get("fph"):
@@ -492,7 +541,7 @@ async def main() -> int:
             if jfly:
                 # JFLY 是『卡号:0.00;』联动生成格式（非裸卡号），只校验前缀
                 jfly_val = await body.evaluate("() => document.getElementById('JFLY')?.value || ''")
-                if not jfly_val.startswith(jfly):
+                if not jfly_val.startswith(jfly + ":"):
                     await st.dump("jfly_format_fail")
                     raise RuntimeError(f"JFLY 格式异常: {jfly_val[:40]!r}（应以经费卡号开头）")
             total = sum(float(b["dj"]) * float(b.get("sl", 1)) for b in bills)
@@ -656,29 +705,8 @@ async def main() -> int:
             # 阻塞期间第一次保存的 302 落地卸载页面，第二次提交 submit 被杀（真实用户页面 idle 无此竞态）。
             # 绕开：等保存 302 落地页面重载后，直接以 saveandaudit=1 调 btnNewEditSaveData 单次提交
             #（等价于 putAuditing 确认后的动作，无 confirm 无竞态）。
-            await asyncio.sleep(3)
-            body = await st.body("typeof myaudit === 'function'", timeout=25)
-            # 带参重开（必须）：保存 302 落地的编辑页缺 zclxbh 字段——在其上提交服务端只保存不提交
-            # （success=保存成功、流程无节点，实测）。重导航后必须等 URL 真正变化再取 frame
-            #（跳转中 st.body 会抓到 detached 旧文档，操作全部落空——231545/232006 两轮失败根因）。
-            wid_for_url = await body.evaluate("() => document.getElementById('wid')?.value || ''")
-            if wid_for_url and "zclxbh=" not in (body.url or ""):
-                await body.evaluate(f"() => location.href = '/zcgl/bzgl/bzd/bzdxx_EditPage.jsp?wid={wid_for_url}&zclxbh=PLHC&sumZclx=HC'")
-                nav_deadline = time.time() + 20
-                while time.time() < nav_deadline:
-                    b = next((f for f in page.frames if f.name == "BodyFrame"), None)
-                    if b is not None and "zclxbh=PLHC" in b.url:
-                        try:
-                            if await b.evaluate("() => typeof myaudit === 'function' && !!document.getElementById('btnPutAuditing')"):
-                                body = b
-                                break
-                        except Exception:
-                            pass
-                    await asyncio.sleep(0.5)
-                else:
-                    await st.dump("renav_timeout")
-                    raise RuntimeError("带参重开编辑页超时（BodyFrame 未就绪）")
-                log("已按带参 URL 重开编辑页（zclxbh=PLHC&sumZclx=HC）")
+            body = await open_saved_hc_draft(st, page, bill_no_holder["bzbh"])
+            log("已通过 eLab 列表编辑入口打开草稿")
             # 2026-09-10 定案：参数直写两度翻车（operator=putAuditing → 状态审核中但流程未启动无处理人；
             # saveandaudit+refresh=2 → 后端纯保存）。最终方案 = 零猜测：dialog 全自动应答 + 点击原生
             # 「提交审核」按钮，让页面自己的 myaudit→confirm→putAuditing 链全权处理——与人工操作完全同路径。
@@ -713,60 +741,11 @@ async def main() -> int:
                       jflyEl.value = card + ':0.00;';
                     }""", jfly)
                     log("JFLY 直写兜底完成")
-                # 提交偶发竞态（dialog accept 竞态/302 时序），失败自动重试一次：重开带参页再点
-                async def nav_edit_page(wid: str) -> None:
-                    """带参重导航到编辑页并等 BodyFrame 就绪；全程 try，detached/网络错误不炸任务。"""
-                    target = next((f for f in page.frames if f.name == "BodyFrame"), None)
-                    if target is None:
-                        return
-                    try:
-                        await target.evaluate(f"() => location.href = '/zcgl/bzgl/bzd/bzdxx_EditPage.jsp?wid={wid}&zclxbh=PLHC&sumZclx=HC'")
-                    except Exception:
-                        pass
-                    deadline = time.time() + 20
-                    while time.time() < deadline:
-                        b2 = next((f for f in page.frames if f.name == "BodyFrame"), None)
-                        if b2 is not None and "zclxbh=PLHC" in b2.url and "chromewebdata" not in b2.url:
-                            try:
-                                if await b2.evaluate("() => typeof myaudit === 'function' && !!document.getElementById('btnPutAuditing') && document.readyState === 'complete'"):
-                                    body = b2
-                                    return
-                            except Exception:
-                                pass
-                        await asyncio.sleep(0.5)
-
-                for attempt in (1, 2, 3):
-                    if attempt >= 2:
-                        log(f"提交第 {attempt - 1} 次未确认生效，自动重试 …")
-                    # 页面 settle：302 落地后 bzd.js 的事件绑定需要时间（手工 4s 成功/0s 失败对照）
-                    await asyncio.sleep(4)
-                    # 网络错误页兜底（chrome-error）：重新导航编辑页
-                    b_now = next((f for f in page.frames if f.name == "BodyFrame"), None)
-                    if b_now is not None and "chromewebdata" in b_now.url:
-                        log("检测到页面加载错误（chrome-error），重新导航编辑页 …")
-                        await nav_edit_page(wid_for_url)
-                    clicked = await body.evaluate("""() => {
-                      const btn = document.getElementById('btnPutAuditing');
-                      if (!btn) return '提交按钮不存在';
-                      btn.click();
-                      return '已点击「提交审核」';
-                    }""")
-                    log(f"提交入口（第 {attempt} 次）：{clicked}")
-                    # 原生链：confirm 接受 → 表单 submit → 页面流转 → 回执 alert 自动关闭
-                    await asyncio.sleep(12)
-                    for entry in dialog_log:
-                        log(f"弹窗回执 {entry}")
-                    # 校验类拦截（无需重试，直接失败分类）
-                    if any(("尚未保存" in e or "提交失败" in e or "备注购买理由" in e or "请备注" in e) for e in dialog_log):
-                        break
-                    # 第 1 次后准备重试：重开带参编辑页保证干净起点（现抓 frame + 全 try，detached 不炸）
-                    if attempt == 1:
-                        log("提交第一次未确认生效，自动重试一次 …")
-                        try:
-                            await nav_edit_page(wid_for_url)
-                        except Exception as e:
-                            log(f"重试导航失败：{str(e)[:80]}")
-                        dialog_log.clear()
+                await body.click("#btnPutAuditing")
+                log("已点击提交审核，等待列表状态回验")
+                await asyncio.sleep(12)
+                for entry in dialog_log:
+                    log(f"弹窗回执 {entry}")
                 # 提交后遥测：确认表单 submit 是否真的发生（页面应已 302 跳转并带回执）
                 b = next((f for f in page.frames if f.name == "BodyFrame"), None)
                 if b is not None:

@@ -137,10 +137,16 @@ export function quarterOfKey(key: string): [number, 1 | 2 | 3 | 4] | null {
   return [Number(match[1]), Number(match[2]) as 1 | 2 | 3 | 4];
 }
 
-/** 季度交费确认的开启日：该季度最后一个月的 7 号（当季缴款落定后确认）。 */
+/** 季度交费确认的开启日：该季度最后一个月的 1 号。 */
 export function quarterConfirmationOpensOn(year: number, quarter: 1 | 2 | 3 | 4): Date {
   const lastMonth = quarterMonths(quarter)[2];
-  return new Date(year, lastMonth - 1, 7, 0, 0, 0);
+  return new Date(year, lastMonth - 1, 1, 0, 0, 0);
+}
+
+/** 仅当前季度末月缺工资时临时沿用上月；返回值不写入工资记录。 */
+export function dfEstimateValues(years: Record<string, Record<string, DfMonthValues>>, year: number, month: number, now = new Date()): DfMonthValues | undefined {
+  if (month % 3 !== 0 || year !== now.getFullYear() || month !== now.getMonth() + 1 || years[String(year)]?.[String(month)]) return undefined;
+  return years[String(year)]?.[String(month - 1)];
 }
 
 /** 该季度交费确认是否已开启（过去/已到开启日的季度为 true，未来季度 false）。 */

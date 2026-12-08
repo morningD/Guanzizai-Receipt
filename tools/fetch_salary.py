@@ -25,11 +25,9 @@ from datetime import datetime
 from pathlib import Path
 
 from ecnu_treasury import (
-    DEBUG_DIR,
     STORAGE_PATH,
+    TREASURY_URL,
     ensure_logged_in,
-    get_credentials,
-    sso_login,
 )
 from playwright.async_api import async_playwright
 
@@ -139,19 +137,45 @@ async def _form_loaded(cf) -> bool:
 
 
 async def _query_salary(content_frame, page, year: int, month: int) -> None:
-    """在工资查询表单中设置年月并点击汇总查询"""
+    """等待本次查询请求及表格加载完成，不能把上一月残留表格当成结果。"""
+    await page.wait_for_load_state('networkidle', timeout=30_000)
     await content_frame.locator('select[name*="d-year"]').select_option(label=f'{year}年')
     await content_frame.locator('select[name*="d-month_1"]').select_option(label=f'{month}月')
     await content_frame.locator('select[name*="d-month_2"]').select_option(label=f'{month}月')
+    # 年月选择自身会触发异步请求；先等待它们结束，才能把后续查询响应归属于本次点击。
+    await page.wait_for_load_state('networkidle', timeout=30_000)
 
-    await content_frame.evaluate('''() => {
+    async with page.expect_response(
+        lambda response: response.request.method == 'POST'
+        and response.url.split('?', 1)[0].endswith('/commonQuery_doQuery.action'),
+        timeout=30_000,
+    ) as query:
+        clicked = await content_frame.evaluate('''() => {
         var candidates = document.querySelectorAll('a, button');
         for (var el of candidates) {
             if (el.textContent.trim() === '汇总查询' && el.offsetParent !== null) {
-                el.click(); return;
+                el.click(); return true;
             }
         }
+        return false;
     }''')
+        if not clicked:
+            raise RuntimeError('未找到工资汇总查询按钮')
+    response = await query.value
+    if not response.ok:
+        raise RuntimeError('工资查询请求未成功')
+    # networkidle 等待响应传输结束及随后触发的表格请求。
+    await page.wait_for_load_state('networkidle', timeout=30_000)
+    await content_frame.wait_for_function('''() => {
+        const tables = document.querySelectorAll('table.ui-jqgrid-btable');
+        const loading = [...document.querySelectorAll('.loading, .ui-jqgrid-loading, .loadui')]
+            .some(el => el.offsetWidth || el.offsetHeight);
+        return tables.length > 0 && !loading && (!window.jQuery || window.jQuery.active === 0);
+    }''', timeout=30_000)
+    for selector, label in [('d-year', f'{year}年'), ('d-month_1', f'{month}月'), ('d-month_2', f'{month}月')]:
+        selected = await content_frame.locator(f'select[name*="{selector}"]').evaluate('(el) => el.selectedOptions[0]?.textContent.trim()')
+        if selected != label:
+            raise RuntimeError('工资查询月份发生变化，结果未保存')
 
 
 async def _extract_salary_data(content_frame) -> dict:
@@ -177,7 +201,22 @@ async def _extract_salary_data(content_frame) -> dict:
 
 
 async def fetch_months(months: list[tuple[int, int]], force: bool = False) -> None:
-    username, password = get_credentials()
+    stats = {'fetched': 0, 'skipped': 0, 'empty': 0, 'failed': 0, 'future': 0}
+    today = datetime.now()
+    pending = []
+    for year, month in months:
+        month_key = f'{year}-{month:02d}'
+        if (year, month) > (today.year, today.month):
+            stats['future'] += 1
+            emit({'month': month_key, 'status': 'future'})
+        elif not force and load_year(year)['months'].get(str(month)):
+            stats['skipped'] += 1
+            emit({'month': month_key, 'status': 'skipped'})
+        else:
+            pending.append((year, month))
+    if not pending:
+        emit({'done': True, **stats})
+        return
 
     async with async_playwright() as p:
         browser = await launch_chromium(p, headless=True)
@@ -189,57 +228,61 @@ async def fetch_months(months: list[tuple[int, int]], force: bool = False) -> No
             await browser.close()
             raise SystemExit(1)
 
-        print('导航到个人工资查询...', flush=True)
-        cf = await _navigate_to_salary_query(page)
-        if not await wait_until(lambda: _form_loaded(cf)):
-            debug_path = DEBUG_DIR / 'debug_form.png'
-            await page.screenshot(path=str(debug_path), full_page=True)
-            await browser.close()
-            raise RuntimeError(f'工资查询表单未加载（调试截图: {debug_path}）')
+        await page.close()
 
-        stats = {'fetched': 0, 'skipped': 0, 'empty': 0, 'failed': 0, 'future': 0}
-        today = datetime.now()
-        for year, month in months:
-            month_key = f'{year}-{month:02d}'
-            if (year, month) > (today.year, today.month):
-                # 未来发薪月工资单不存在：财务系统对未来月的查询会残留当前数据，绝不能入库
-                stats['future'] += 1
-                emit({'month': month_key, 'status': 'future'})
-                continue
+        # 学校财务系统的并发查询会互相干扰，保持同一账户串行。
+        semaphore = asyncio.Semaphore(1)
 
-            store = load_year(year)
-            if not force and store['months'].get(str(month)):
-                stats['skipped'] += 1
-                emit({'month': month_key, 'status': 'skipped'})
-                continue
+        async def fetch_one(year: int, month: int) -> None:
+            async with semaphore:
+                month_key = f'{year}-{month:02d}'
+                store = load_year(year)
+                # 等待期间其他任务可能已写入该月份。
+                if not force and store['months'].get(str(month)):
+                    stats['skipped'] += 1
+                    emit({'month': month_key, 'status': 'skipped'})
+                    return
 
-            try:
-                await _query_salary(cf, page, year, month)
+                page = None
+                try:
+                    emit({'month': month_key, 'status': 'started'})
+                    # 旧财务页面在同一窗口连续切换时可能不再发起查询；每月使用独立页面。
+                    page = await context.new_page()
+                    await page.goto(TREASURY_URL, wait_until='domcontentloaded')
+                    if 'sso.ecnu.edu.cn' in page.url and not await ensure_logged_in(page):
+                        raise RuntimeError('无法登录财务系统')
+                    cf = await _navigate_to_salary_query(page)
+                    if not await wait_until(lambda: _form_loaded(cf)):
+                        raise RuntimeError('工资查询表单未加载')
+                    await _query_salary(cf, page, year, month)
 
-                # 等待结果表格出现非空数据（老系统渲染慢；超时按空数据处理）
-                async def has_data() -> bool:
-                    try:
-                        return bool(await _extract_salary_data(cf))
-                    except Exception:
-                        return False
-                got = await wait_until(has_data, timeout_s=15)
-                data = await _extract_salary_data(cf) if got else {}
+                    # _query_salary 已等待本次查询及加载完成；空表才表示没有查询到数据。
+                    data = await _extract_salary_data(cf)
 
-                if not data:
-                    # 未发工资的月份查询结果为空：记录但不算失败
-                    stats['empty'] += 1
-                    emit({'month': month_key, 'status': 'empty'})
-                    continue
+                    if not data:
+                        # 未发工资的月份查询结果为空：记录但不算失败
+                        stats['empty'] += 1
+                        emit({'month': month_key, 'status': 'empty'})
+                        return
 
-                mapped = {FIELD_MAPPING.get(k, k): v for k, v in data.items()}
-                store['months'][str(month)] = mapped
-                save_year(store)
-                stats['fetched'] += 1
-                emit({'month': month_key, 'status': 'fetched', 'fields': len(mapped)})
-            except Exception as error:
-                stats['failed'] += 1
-                emit({'month': month_key, 'status': 'failed', 'error': str(error)[:200]})
-
+                    mapped = {FIELD_MAPPING.get(k, k): v for k, v in data.items()}
+                    # 并发月份可能属于同一年：写入前重新读取，避免覆盖另一任务的结果。
+                    store = load_year(year)
+                    if not force and store['months'].get(str(month)):
+                        stats['skipped'] += 1
+                        emit({'month': month_key, 'status': 'skipped'})
+                        return
+                    store['months'][str(month)] = mapped
+                    save_year(store)
+                    stats['fetched'] += 1
+                    emit({'month': month_key, 'status': 'fetched', 'fields': len(mapped)})
+                except Exception as error:
+                    stats['failed'] += 1
+                    emit({'month': month_key, 'status': 'failed', 'error': str(error)[:200]})
+                finally:
+                    if page and not page.is_closed():
+                        await page.close()
+        await asyncio.gather(*(fetch_one(year, month) for year, month in pending))
         await context.storage_state(path=str(STORAGE_PATH))
         await browser.close()
 

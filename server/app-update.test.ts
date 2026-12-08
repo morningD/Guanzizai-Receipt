@@ -119,6 +119,21 @@ test("更新检查记录真实结果，日志不包含异常原文", async () =>
   expect(JSON.stringify(events)).not.toContain("虚构敏感路径与令牌");
 });
 
+test("自动检查只读取发布信息，不下载更新或修改本地文件", async () => {
+  await workspace(async (install, data) => {
+    const beforeInstall = await snapshot(install);
+    const beforeData = await snapshot(data);
+    const request = fakeRelease();
+    let result = "";
+    const response = { writeHead: () => undefined, end: (body: string) => { result = body; } } as unknown as ServerResponse;
+    await createAppUpdateHandler({ request, installRoot: install, dataRoot: data, version: "0.1.0" })({ method: "GET" } as IncomingMessage, response);
+    expect(JSON.parse(result)).toEqual({ available: true, version: "0.2.0" });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(await snapshot(install)).toEqual(beforeInstall);
+    expect(await snapshot(data)).toEqual(beforeData);
+  });
+});
+
 test("在原程序目录启用新版，配置和原始票据逐字节保持一致", async () => {
   await workspace(async (install, data) => {
     for (const [name, bytes] of Object.entries({

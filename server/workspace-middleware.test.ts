@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { createLocalMaterialsMiddleware } from "./local-materials";
+import { buildSubmitPlan, createLocalMaterialsMiddleware } from "./local-materials";
 import { prepareWorkspaceCli } from "./workspace-cli";
 import { removeWorkspaceTemplates, workspaceTemplateCopy } from "./workspace-templates";
 
@@ -33,6 +33,236 @@ async function serve(root: string, profileId: string, namespace: string): Promis
 }
 
 describe("实验性工作空间接口", () => {
+  it("日常递交清单以票据集及费用组生成参考摘要", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "receipt-daily-summary-"));
+    try {
+      await mkdir(path.join(root, "data"), { recursive: true });
+      const title = "2026 年 10 月日常票据";
+      await writeFile(path.join(root, "data/receipt-lines.json"), JSON.stringify({ lines: [
+        { id: "original", title, kind: "日常", folder: "receipts" },
+        { id: "split", title: `${title}·低值易耗设备`, kind: "日常", folder: "receipts" },
+      ] }));
+      await writeFile(path.join(root, "data/reimbursement-model.json"), JSON.stringify({ sets: [], expenses: [{ id: "e", setId: "original", typeId: "low-value-gear", amountCny: 100 }], evidence: [], links: [] }));
+      const groupPlan = await buildSubmitPlan(root, "original", "张三", "", "低值易耗设备");
+      const splitPlan = await buildSubmitPlan(root, "split", "张三", "");
+      expect(groupPlan.summary).toBe(`${title}·低值易耗设备`);
+      expect(splitPlan.summary).toBe(groupPlan.summary);
+      expect(groupPlan.formFields).toContainEqual({ label: "参考摘要（财务系统自动生成）", value: groupPlan.summary });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  it("签名和会员凭证保存失败写入当前用户的脱敏业务日志", async () => {
+    const base = await mkdtemp(path.join(tmpdir(), "receipt-profile-log-"));
+    const [one, two] = await Promise.all([serve(path.join(base, "a"), "user-a", "profile-log-a"), serve(path.join(base, "b"), "user-b", "profile-log-b")]);
+    try {
+      for (const endpoint of ["user-signature", "membership-document"]) {
+        const response = await fetch(`${one.url}/api/${endpoint}?filename=secret.pdf`, { method: "POST", body: "secret-content" });
+        expect(response.status).toBe(403);
+      }
+      const report = await (await fetch(`${one.url}/api/diagnostics`)).json();
+      for (const event of ["signature-save", "membership-save"]) {
+        expect(report.events).toContainEqual(expect.objectContaining({ scope: "settings", event, status: 403, failureCategory: "permission_denied" }));
+      }
+      expect(JSON.stringify(report)).not.toMatch(/secret/);
+      const other = await (await fetch(`${two.url}/api/diagnostics`)).json();
+      expect(other.events.some((event: { event: string }) => ["signature-save", "membership-save"].includes(event.event))).toBe(false);
+    } finally {
+      await Promise.all([one, two].map(({ server }) => closeTestServer(server)));
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+  it.skipIf(process.platform === "win32")("重启后仅从一致的完成证据和实时草稿恢复状态", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "receipt-draft-recovery-"));
+    const jobId = "online-11111111-1111-4111-8111-111111111111";
+    const config = { lineId: "line-a", invoicePaths: ["receipts/a.pdf"], autoSubmit: false, summary: "测试差旅" };
+    const logs = path.join(root, "data", "autobx_logs");
+    const evidence = path.join(logs, "evidence", "20261207_120000_full");
+    const fakePython = path.join(root, "fake-python");
+    await writeFile(fakePython, '#!/bin/sh\nprintf \'##DRAFTS##[{"id":"1","text":"4123456 测试差旅 100.00"}]\\n\'\n');
+    await chmod(fakePython, 0o700);
+    const previous = process.env.RECEIPT_PYTHON_BIN;
+    process.env.RECEIPT_PYTHON_BIN = fakePython;
+    await mkdir(evidence, { recursive: true });
+    await writeFile(path.join(root, "data", "receipt-lines.json"), JSON.stringify({ lines: [{ id: "line-a", folder: "receipts" }] }));
+    await writeFile(path.join(logs, `online_${jobId}.json`), JSON.stringify(config));
+    await writeFile(path.join(evidence, "summary.json"), JSON.stringify({ status: "DRAFT-READY", billNo: "4123456", config: { ...config, summary: "其他" } }));
+    const service = await serve(root, "user-a", "draft-recovery-a");
+    try {
+      expect((await fetch(`${service.url}/api/online-submit-status?jobId=${jobId}`)).status).toBe(404);
+      await writeFile(path.join(evidence, "summary.json"), JSON.stringify({ status: "DRAFT-READY", billNo: "4123456", config }));
+      let result: { state?: string; billNo?: string } = {};
+      for (let attempt = 0; attempt < 100; attempt++) {
+        result = await (await fetch(`${service.url}/api/online-submit-status?jobId=${jobId}`)).json();
+        if (result.state !== "running") break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(result).toMatchObject({ state: "awaiting", billNo: "4123456" });
+      const staleJobId = "online-22222222-2222-4222-8222-222222222222";
+      await writeFile(path.join(logs, `online_${staleJobId}.json`), JSON.stringify(config));
+      await writeFile(fakePython, "#!/bin/sh\nprintf '##DRAFTS##[]\\n'\n");
+      let stale: { state?: string } = {};
+      for (let attempt = 0; attempt < 100; attempt++) {
+        stale = await (await fetch(`${service.url}/api/online-submit-status?jobId=${staleJobId}`)).json();
+        if (stale.state !== "running") break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(stale.state).toBe("failed");
+    } finally {
+      if (previous === undefined) delete process.env.RECEIPT_PYTHON_BIN; else process.env.RECEIPT_PYTHON_BIN = previous;
+      await closeTestServer(service.server);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  it.skipIf(process.platform === "win32")("工资刷新运行中返回逐月进度，结束后保留结果", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "receipt-df-progress-"));
+    const fakePython = path.join(root, "fake-python");
+    await writeFile(fakePython, '#!/bin/sh\nprintf \'{"month":"2020-01","status":"started"}\\n\'\nsleep 1\nprintf \'{"month":"2020-01","status":"fetched"}\\n\'\n');
+    await chmod(fakePython, 0o700);
+    const previous = process.env.RECEIPT_PYTHON_BIN;
+    process.env.RECEIPT_PYTHON_BIN = fakePython;
+    const service = await serve(root, "user-a", "df-progress-a");
+    try {
+      const response = await fetch(`${service.url}/api/df-refresh`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ months: ["2020-01"] }) });
+      const { jobId } = await response.json();
+      let running: { state?: string; progress?: Record<string, string> } = {};
+      for (let i = 0; i < 40; i++) {
+        running = await (await fetch(`${service.url}/api/df-refresh-status?jobId=${jobId}`)).json();
+        if (running.progress?.['2020-01'] === 'started') break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(running).toMatchObject({ state: 'running', progress: { '2020-01': 'started' } });
+      let done: typeof running = {};
+      for (let i = 0; i < 100; i++) {
+        done = await (await fetch(`${service.url}/api/df-refresh-status?jobId=${jobId}`)).json();
+        if (done.state !== 'running') break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(done).toMatchObject({ state: 'completed', progress: { '2020-01': 'fetched' } });
+    } finally {
+      if (previous === undefined) delete process.env.RECEIPT_PYTHON_BIN; else process.env.RECEIPT_PYTHON_BIN = previous;
+      await closeTestServer(service.server);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  it.skipIf(process.platform === "win32")("同一用户不能同时启动两次工资刷新", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "receipt-df-job-lock-"));
+    const fakePython = path.join(root, "fake-python");
+    await writeFile(fakePython, "#!/bin/sh\nsleep 1\n");
+    await chmod(fakePython, 0o700);
+    const previous = process.env.RECEIPT_PYTHON_BIN;
+    process.env.RECEIPT_PYTHON_BIN = fakePython;
+    const service = await serve(root, "user-a", "df-lock-a");
+    try {
+      const start = () => fetch(`${service.url}/api/df-refresh`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ months: ["2020-01"] }) });
+      const results = await Promise.all([start(), start()]);
+      expect(results.map((response) => response.status).sort()).toEqual([202, 409]);
+      const job = await results.find((response) => response.status === 202)!.json();
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const status = await (await fetch(`${service.url}/api/df-refresh-status?jobId=${job.jobId}`)).json();
+        if (status.state !== "running") break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    } finally {
+      if (previous === undefined) delete process.env.RECEIPT_PYTHON_BIN; else process.env.RECEIPT_PYTHON_BIN = previous;
+      await closeTestServer(service.server);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  it("仅接收受限前端异常并写入当前用户日志", async () => {
+    const base = await mkdtemp(path.join(tmpdir(), "receipt-client-log-"));
+    const [one, two] = await Promise.all([serve(path.join(base, "a"), "user-a", "client-a"), serve(path.join(base, "b"), "user-b", "client-b")]);
+    const send = (body: unknown, headers: Record<string, string> = {}) => fetch(`${one.url}/api/client-log`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+    try {
+      expect((await send({ event: "render-error" })).status).toBe(204);
+      expect((await send({ event: "window-error", detail: "private" })).status).toBe(400);
+      expect((await send({ event: "private" })).status).toBe(400);
+      expect((await send({ event: "window-error" }, { Origin: "http://evil.invalid" })).status).toBe(403);
+      expect((await send({ event: "window-error", data: "x".repeat(600) })).status).toBe(413);
+      const [a, b] = await Promise.all([one, two].map(async ({ url }) => (await (await fetch(`${url}/api/diagnostics`)).json()).events));
+      expect(a.filter((entry: { scope: string }) => entry.scope === "ui")).toEqual([expect.objectContaining({ event: "render-error", level: "error" })]);
+      expect(JSON.stringify(a)).not.toContain("private");
+      expect(b.some((entry: { scope: string }) => entry.scope === "ui")).toBe(false);
+      for (let i = 0; i < 26; i++) expect((await send({ event: "window-error" })).status).toBe(204);
+      expect((await send({ event: "window-error" })).status).toBe(429);
+    } finally {
+      await Promise.all([one.server, two.server].map(closeTestServer));
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+  it("主要业务请求记录可读结果、脱敏并按用户隔离", async () => {
+    const base = await mkdtemp(path.join(tmpdir(), "receipt-business-log-"));
+    const roots = [path.join(base, "a"), path.join(base, "b")];
+    await Promise.all(roots.map((root) => mkdir(path.join(root, "data"), { recursive: true })));
+    const [one, two] = await Promise.all([serve(roots[0], "user-a", "log-a"), serve(roots[1], "user-b", "log-b")]);
+    try {
+      const send = (route: string, body: unknown) => fetch(`${one.url}${route}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      expect((await send("/api/df/month", { year: 2026, month: 1, values: { salary: 987654321 } })).status).toBe(200);
+      expect((await send("/api/df/month", { year: 2026, month: 13, values: { secret: 987654321 } })).status).toBe(400);
+      expect((await send("/api/receipt-lines", { lines: [{ id: "private-line", title: "private-title", kind: "差旅" }] })).status).toBe(200);
+      const [a, b] = await Promise.all([one, two].map(async ({ url }) => (await (await fetch(`${url}/api/diagnostics`)).json()).events));
+      const entries = a.filter((item: { scope: string; event: string }) => item.scope === "df" && item.event === "month-save");
+      expect(entries.map((item: { status: number }) => item.status)).toEqual([200, 400]);
+      expect(entries[1].failureCategory).toBe("invalid_input");
+      expect(entries.every((item: { traceId?: string }) => item.traceId)).toBe(true);
+      expect(JSON.stringify(entries)).not.toContain("987654321");
+      expect(a).toContainEqual(expect.objectContaining({ scope: "receipt-lines", event: "added", addedCount: 1 }));
+      expect(JSON.stringify(a)).not.toMatch(/private-line|private-title/);
+      expect(b.some((item: { scope: string }) => item.scope === "df")).toBe(false);
+    } finally {
+      await Promise.all([one.server, two.server].map(closeTestServer));
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+  it.skipIf(process.platform === "win32")("预算后台任务记录最终失败而不泄露脚本输出", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "receipt-budget-log-"));
+    const fakePython = path.join(root, "fake-python");
+    await writeFile(fakePython, "#!/bin/sh\nprintf 'private-script-output' >&2\nexit 7\n");
+    await chmod(fakePython, 0o700);
+    const previous = process.env.RECEIPT_PYTHON_BIN;
+    process.env.RECEIPT_PYTHON_BIN = fakePython;
+    const service = await serve(root, "user-a", "budget-a");
+    try {
+      const response = await fetch(`${service.url}/api/budgets-refresh`, { method: "POST" });
+      expect(response.status).toBe(202);
+      const { jobId } = await response.json();
+      let state = "running";
+      for (let i = 0; i < 500 && state === "running"; i++) {
+        state = (await (await fetch(`${service.url}/api/budgets-refresh-status?jobId=${jobId}`)).json()).state;
+        if (state === "running") await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(state).toBe("failed");
+      const events = (await (await fetch(`${service.url}/api/diagnostics`)).json()).events.filter((item: { scope: string }) => item.scope === "budget");
+      expect(events).toEqual(expect.arrayContaining([expect.objectContaining({ event: "refresh", status: 202 }), expect.objectContaining({ event: "refresh-failed", exitCode: 7 })]));
+      expect(JSON.stringify(events)).not.toContain("private-script-output");
+    } finally {
+      if (previous === undefined) delete process.env.RECEIPT_PYTHON_BIN; else process.env.RECEIPT_PYTHON_BIN = previous;
+      await closeTestServer(service.server);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  it("学生津贴操作写入当前用户的脱敏日志", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "receipt-labor-log-"));
+    const labor = path.join(root, "data", "labor");
+    await mkdir(labor, { recursive: true });
+    await writeFile(path.join(labor, "months.json"), JSON.stringify({ months: { "2026-10": { generatedAt: "2026-10-01" } } }));
+    const service = await serve(root, "user-a", "labor-a");
+    const send = (route: string, method: string, body: unknown) => fetch(`${service.url}${route}`, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    try {
+      expect((await send("/api/labor/roster", "PUT", { members: [{ name: "私密姓名", studentId: "私密学号", amount: 987654321 }] })).status).toBe(200);
+      expect((await send("/api/labor/confirm", "POST", { month: "2026-10", confirmed: true })).status).toBe(200);
+      expect((await send("/api/labor/confirm", "POST", { month: "2026-10", confirmed: false })).status).toBe(200);
+      expect((await send("/api/labor/confirm", "POST", { month: "invalid" })).status).toBe(400);
+      expect((await send("/api/labor/settings", "PUT", { enabled: false })).status).toBe(200);
+      const report = await (await fetch(`${service.url}/api/diagnostics`)).json();
+      const events = report.events.filter((event: { scope: string }) => event.scope === "labor");
+      expect(events.map((event: { event: string }) => event.event)).toEqual(expect.arrayContaining(["roster-saved", "confirmed", "confirmation-cancelled", "confirm-failed", "disabled"]));
+      expect(JSON.stringify(events)).not.toMatch(/私密姓名|私密学号|987654321|2026-10/);
+    } finally {
+      await closeTestServer(service.server);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
   it("持久化凭证关联变化时仅记录数量，不记录票据标识", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "receipt-match-log-"));
     await mkdir(path.join(root, "data"), { recursive: true });
@@ -186,6 +416,10 @@ describe("实验性工作空间接口", () => {
         }
         expect(job.state).toBe("completed");
       }
+      const noteReports = await Promise.all([one, two].map(async ({ url }) => (await (await fetch(`${url}/api/diagnostics`)).json()).events.filter((event: { scope: string }) => event.scope === "notes")));
+      expect(noteReports[0]).toEqual(expect.arrayContaining([expect.objectContaining({ event: "traffic", status: 202 }), expect.objectContaining({ event: "traffic-completed" })]));
+      expect(noteReports[1]).toEqual(expect.arrayContaining([expect.objectContaining({ event: "rebooking", status: 202 }), expect.objectContaining({ event: "rebooking-completed" })]));
+      expect(JSON.stringify(noteReports)).not.toMatch(/虚构行程|虚构改签|ai-scope-key/);
       const before = used.length;
       expect((await post(one.url, "/api/ai-traffic-note", { backend: "api", profileId: "user-b", context: "不应发送" })).status).toBe(403);
       expect(used).toHaveLength(before);
@@ -208,7 +442,7 @@ describe("实验性工作空间接口", () => {
     await Promise.all(roots.map(async (root, index) => {
       await Promise.all(["data", folder].map((directory) => mkdir(path.join(root, directory), { recursive: true })));
       await writeFile(path.join(root, receipt), `invoice-${index}`);
-      await writeFile(path.join(root, "data/reimbursement-model.json"), JSON.stringify({ sets: [{ id: "same-line", title: "测试", kind: "日常", status: "active", folder, requirements: [], groups: [] }], expenses: [{ id: "expense", setId: "same-line", typeId: "cloud-service", amountCny: 100 }], evidence: [{ id: "evidence", path: receipt, typeId: "invoice" }], links: [{ evidenceId: "evidence", expenseId: "expense", role: "invoice" }] }));
+      await writeFile(path.join(root, "data/reimbursement-model.json"), JSON.stringify({ sets: [{ id: "same-line", title: "测试", kind: "日常", status: "active", createdAt: "2026-10-04", folder, requirements: [], groups: [] }], expenses: [{ id: "expense", setId: "same-line", typeId: "cloud-service", amountCny: 100 }], evidence: [{ id: "evidence", path: receipt, typeId: "invoice" }], links: [{ evidenceId: "evidence", expenseId: "expense", role: "invoice" }] }));
       await writeFile(path.join(root, "data/receipt-lines.json"), JSON.stringify({ lines: [{ id: "same-line", folder }] }));
       await writeFile(path.join(root, "data/receipt-meta.json"), JSON.stringify({ metadata: { [receipt]: { note: `user-${index}` } } }));
     }));
@@ -225,6 +459,7 @@ describe("实验性工作空间接口", () => {
       expect(response.status).toBe(200);
       const result = await response.json();
       expect(result.moved).toBe(1);
+      expect(result.line.createdAt).toBe("2026-10-04");
       expect(await readFile(path.join(roots[0], result.folder, "测试发票.pdf"), "utf8")).toBe("invoice-0");
       expect(await readFile(path.join(roots[1], receipt), "utf8")).toBe("invoice-1");
       const other = JSON.parse(await readFile(path.join(roots[1], "data/reimbursement-model.json"), "utf8"));
@@ -232,6 +467,52 @@ describe("实验性工作空间接口", () => {
       expect(other.expenses[0].setId).toBe("same-line");
     } finally {
       await closeTestServer(one.server);
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("HC 提交后核对审核状态并下载已通过的单据", async () => {
+    const base = await mkdtemp(path.join(tmpdir(), "receipt-hc-autoprint-"));
+    const folder = "01_报销材料/10_办理中/测试";
+    const invoice = `${folder}/2026_商户_设备_发票.pdf`;
+    await mkdir(path.join(base, folder), { recursive: true });
+    await mkdir(path.join(base, "data/budgets"), { recursive: true });
+    await writeFile(path.join(base, invoice), "synthetic pdf");
+    await writeFile(path.join(base, "data/budgets/project-1.json"), JSON.stringify({ projectName: "项目" }));
+    await writeFile(path.join(base, "data/receipt-lines.json"), JSON.stringify({ lines: [{ id: "line", title: "测试", kind: "日常", folder, projectId: "project-1" }] }));
+    await writeFile(path.join(base, "data/reimbursement-model.json"), JSON.stringify({ sets: [{ id: "line", folder }], expenses: [{ id: "expense", setId: "line", typeId: "low-value-gear", amountCny: 100 }], evidence: [{ id: "invoice", path: invoice, workflowNodeId: "low-value-gear-invoice", extracted: { amount: 100, invoiceNumber: "123456789" } }, { id: "payment", typeId: "payment-proof", extracted: { amount: 100, currency: "CNY" } }], links: [{ expenseId: "expense", evidenceId: "payment", role: "payment" }] }));
+    const fake = path.join(base, "fake-python");
+    const printed = `${folder}/2026-12-08_elab_HC1234567_资产入账单_CNY100.00.pdf`;
+    await writeFile(fake, `#!/bin/sh
+case "$*" in
+ *auto_elab_hc_e2e.py*) printf 'BZDBH=HC1234567\n##ELABSUBMITTED##\n';;
+ *sync_elab_hc_status.py*) printf '{"HC1234567":{"status":"已审核","total":"100","wid":"123456789012"}}\n';;
+ *print_elab_bill.py*) printf '%%PDF-test' > "$RECEIPT_DATA_ROOT/${printed}"; printf 'OK: ${printed}\n';;
+esac
+`);
+    await chmod(fake, 0o700);
+    const previous = process.env.RECEIPT_PYTHON_BIN;
+    process.env.RECEIPT_PYTHON_BIN = fake;
+    const app = await serve(base, "user-a", "elab-a");
+    try {
+      const response = await fetch(`${app.url}/api/elab-hc-submit`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ lineId: "line", plan: { bills: [{ invoiceFile: invoice, dj: "100", sl: "1" }] } }) });
+      expect(response.status).toBe(200);
+      const { jobId } = await response.json();
+      let job: { state: string; log: string[] } = { state: "running", log: [] };
+      for (let attempt = 0; attempt < 500 && job.state === "running"; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        job = await (await fetch(`${app.url}/api/elab-hc-status?jobId=${jobId}`)).json();
+      }
+      expect(job.state).toBe("submitted");
+      expect(job.log.join("\n")).toContain("已审核通过，报账单已下载或已存在");
+      expect(await readFile(path.join(base, printed), "utf8")).toBe("%PDF-test");
+      const lines = JSON.parse(await readFile(path.join(base, "data/receipt-lines.json"), "utf8"));
+      expect(lines.lines[0].elabBills[0].status).toBe("approved");
+      const metadata = JSON.parse(await readFile(path.join(base, "data/receipt-meta.json"), "utf8"));
+      expect(metadata.metadata[printed].classifiedWorkflowNodeId).toBe("low-value-gear-elab");
+    } finally {
+      if (previous === undefined) delete process.env.RECEIPT_PYTHON_BIN; else process.env.RECEIPT_PYTHON_BIN = previous;
+      await closeTestServer(app.server);
       await rm(base, { recursive: true, force: true });
     }
   });
@@ -246,7 +527,7 @@ describe("实验性工作空间接口", () => {
       await writeFile(path.join(root, files[index]), "synthetic pdf");
       await writeFile(path.join(root, "data/budgets/project-1.json"), JSON.stringify({ projectName: "测试项目" }));
       await writeFile(path.join(root, "data/receipt-lines.json"), JSON.stringify({ lines: [{ id: "same-line", title: "测试票据", kind: "日常", folder, projectId: "project-1" }] }));
-      await writeFile(path.join(root, "data/reimbursement-model.json"), JSON.stringify({ sets: [{ id: "same-line", folder }], expenses: [{ id: `expense-${index}`, setId: "same-line", typeId: index ? "cloud-service" : "low-value-gear", amountCny: index ? 250 : 100, merchant: "测试" }], evidence: [{ id: "invoice", path: files[index], workflowNodeId: index ? "cloud-invoice" : "low-value-gear-invoice", extracted: { amount: 100, invoiceNumber: "123456789" } }], links: [] }));
+      await writeFile(path.join(root, "data/reimbursement-model.json"), JSON.stringify({ sets: [{ id: "same-line", folder }], expenses: [{ id: `expense-${index}`, setId: "same-line", typeId: index ? "cloud-service" : "low-value-gear", amountCny: index ? 250 : 100, merchant: "测试" }], evidence: [{ id: "invoice", path: files[index], workflowNodeId: index ? "cloud-invoice" : "low-value-gear-invoice", extracted: { amount: 100, invoiceNumber: "123456789" } }, { id: "payment", typeId: "payment-proof", extracted: { amount: index ? 9.99 : 100, currency: index ? "USD" : "CNY" } }], links: [{ expenseId: `expense-${index}`, evidenceId: "payment", role: "payment" }], exchangeRates: [{ currency: "USD", cnyRate: 7.1234, effectiveDate: "2026-12-07", updatedAt: "2026-12-08", source: "online" }] }));
     }));
     const fakePython = path.join(base, "fake-python");
     await writeFile(fakePython, '#!/bin/sh\nprintf "%s|%s\\n" "$RECEIPT_WORKSPACE_PROFILE_ID" "$RECEIPT_WORKSPACE_CREDENTIAL_NAMESPACE" >> "$RECEIPT_DATA_ROOT/spawn-test"\ncase "$*" in\n *auto_elab_hc_e2e.py*) printf \'BZDBH=HC1234567\\n\';;\n *auto_elab_csf_e2e.py*) printf \'##BILL##CSF7654321\\n\';;\nesac\n');
@@ -256,7 +537,10 @@ describe("实验性工作空间接口", () => {
     const [one, two] = await Promise.all([serve(roots[0], "user-a", "elab-a"), serve(roots[1], "user-b", "elab-b")]);
     const post = (url: string, endpoint: string, body: unknown) => fetch(`${url}${endpoint}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     try {
-      const starts = await Promise.all([post(one.url, "/api/elab-hc-submit", { lineId: "same-line", autoSubmit: false }), post(two.url, "/api/elab-csf-submit", { lineId: "same-line", autoSubmit: false })]);
+      const csfPlanResponse = await fetch(`${two.url}/api/elab-csf-plan?lineId=same-line`);
+      expect(csfPlanResponse.status).toBe(200);
+      const csfPlan = (await csfPlanResponse.json()).plan;
+      const starts = await Promise.all([post(one.url, "/api/elab-hc-submit", { lineId: "same-line", autoSubmit: false, plan: { bills: [{ invoiceFile: files[0], dj: "100", sl: "1" }] } }), post(two.url, "/api/elab-csf-submit", { lineId: "same-line", autoSubmit: false, plan: { bills: csfPlan.bills } })]);
       expect(starts.map((response) => response.status)).toEqual([200, 200]);
       const [hcId, csfId] = await Promise.all(starts.map(async (response) => (await response.json()).jobId as string));
       expect((await fetch(`${two.url}/api/elab-hc-status?jobId=${hcId}`)).status).toBe(404);
@@ -268,7 +552,15 @@ describe("实验性工作空间接口", () => {
           if (bill) break;
           await new Promise((resolve) => setTimeout(resolve, 10));
         }
-        expect(bill).toMatchObject(index ? { billNo: "CSF7654321", amountCny: 250, system: "wxzc" } : { billNo: "HC1234567", amountCny: 100, system: "zcgl" });
+        expect(bill).toMatchObject(index ? { billNo: "CSF7654321", amountCny: 71.16, system: "wxzc", detailSnapshot: [{ expenseId: "expense-1", paidCurrency: "USD", paidAmount: 9.99, rateDate: "2026-12-07", rateValue: "7.123", dj: "71.16" }] } : { billNo: "HC1234567", amountCny: 100, system: "zcgl" });
+        if (index === 1) {
+          const stale = JSON.parse(await readFile(path.join(root, "data/receipt-lines.json"), "utf8"));
+          delete stale.lines[0].elabBills[0].detailSnapshot;
+          const staleWrite = await fetch(`${two.url}/api/receipt-lines`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(stale) });
+          expect(staleWrite.status).toBe(200);
+          const saved = JSON.parse(await readFile(path.join(root, "data/receipt-lines.json"), "utf8"));
+          expect(saved.lines[0].elabBills[0].detailSnapshot[0]).toMatchObject({ paidCurrency: "USD", rateDate: "2026-12-07", rateValue: "7.123" });
+        }
         expect(await readFile(path.join(root, "spawn-test"), "utf8")).toContain(index ? "user-b|elab-b" : "user-a|elab-a");
         const report = await (await fetch(`${index ? two.url : one.url}/api/diagnostics`)).json();
         const operationId = starts[index].headers.get("X-Receipt-Operation-Id");
@@ -292,6 +584,44 @@ describe("实验性工作空间接口", () => {
       await rm(base, { recursive: true, force: true });
     }
   }, 15_000);
+
+  it.skipIf(process.platform === "win32")("递交清单从铁路票原文生成差旅摘要和附件说明", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "receipt-rail-plan-"));
+    const folder = "01_报销材料/10_办理中/测试会议";
+    const go = `${folder}/go.pdf`, back = `${folder}/back.pdf`, returnProof = `${folder}/return.png`;
+    await mkdir(path.join(root, folder), { recursive: true });
+    await mkdir(path.join(root, "data"), { recursive: true });
+    await Promise.all([go, back, returnProof].map((file) => writeFile(path.join(root, file), "synthetic")));
+    await writeFile(path.join(root, "data", "receipt-lines.json"), JSON.stringify({ lines: [{ id: "rail", title: "测试会议", kind: "国内差旅", folder }] }));
+    await writeFile(path.join(root, "data", "receipt-meta.json"), JSON.stringify({ metadata: { [go]: { classifiedRequirementId: "transport-invoice" }, [back]: { classifiedRequirementId: "transport-invoice" }, [returnProof]: { classifiedRequirementId: "return-transport" } } }));
+    await writeFile(path.join(root, "data", "reimbursement-model.json"), JSON.stringify({ sets: [], expenses: [], evidence: [], links: [] }));
+    const bin = path.join(root, "bin");
+    await mkdir(bin);
+    await writeFile(path.join(bin, "pdftotext"), '#!/bin/sh\ncase "$1" in *go.pdf) printf "电子发票（铁路电子客票）\\n开票日期:2026年12月07日\\n上海虹桥站 G456 武汉站\\n2026年12月04日 13:54开\\n票价:￥366.00\\n";; *) printf "电子发票（铁路电子客票）\\n开票日期:2026年12月07日\\n武汉站 G454 上海虹桥站\\n2026年12月06日 15:00开\\n票价:￥394.00\\n";; esac\n');
+    await chmod(path.join(bin, "pdftotext"), 0o700);
+    const fakePython = path.join(bin, "python");
+    await writeFile(fakePython, "#!/bin/sh\nprintf '##DRAFTS##[]\\n'\n");
+    await chmod(fakePython, 0o700);
+    const oldPath = process.env.PATH, oldPython = process.env.RECEIPT_PYTHON_BIN;
+    process.env.PATH = `${bin}${path.delimiter}${oldPath ?? ""}`;
+    process.env.RECEIPT_PYTHON_BIN = fakePython;
+    const service = await serve(root, "user-rail", "rail-test");
+    try {
+      const response = await fetch(`${service.url}/api/online-submit-plan?lineId=rail&name=${encodeURIComponent("张三")}&homeCity=${encodeURIComponent("上海")}`);
+      expect(response.status).toBe(200);
+      const { plan } = await response.json();
+      expect(plan.summary).toBe("张三武汉差旅");
+      expect(plan.attachmentDesc).toContain("2026-12-04 至 2026-12-06，共 3 天");
+      expect(plan.attachmentDesc).toContain("返程交通凭证");
+      expect(plan.attachmentDesc).not.toContain("去程交通凭证");
+      expect(plan.invoiceCount).toBe(2);
+    } finally {
+      process.env.PATH = oldPath;
+      if (oldPython === undefined) delete process.env.RECEIPT_PYTHON_BIN; else process.env.RECEIPT_PYTHON_BIN = oldPython;
+      await closeTestServer(service.server);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   it.skipIf(process.platform === "win32")("线上递交按用户隔离计划、草稿任务和确认结果", async () => {
     const base = await mkdtemp(path.join(tmpdir(), "receipt-submit-scope-"));
@@ -347,6 +677,17 @@ describe("实验性工作空间接口", () => {
         expect(step).toMatchObject({ traceId: events[0].traceId, spanId: events[1].spanId, parentSpanId: events[0].spanId, durationMs: expect.any(Number) });
         expect(JSON.stringify(events)).not.toContain(job.billNo);
       }
+      // 自动递交请求只返回草稿单号、没有提交成功回执时，不得显示为正常待确认。
+      const autoStart = await post(two.url, "/api/online-submit", { lineId: "same-line", plan: { autoSubmit: "true" } });
+      expect(autoStart.status).toBe(200);
+      const autoId = (await autoStart.json()).jobId;
+      let autoJob: { state?: string; billNo?: string; error?: string } = {};
+      for (let attempt = 0; attempt < 500; attempt++) {
+        autoJob = await (await fetch(`${two.url}/api/online-submit-status?jobId=${autoId}`)).json();
+        if (autoJob.state !== "running") break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(autoJob).toMatchObject({ state: "failed", billNo: "7654321", error: expect.stringContaining("自动提交未确认成功") });
       expect((await post(two.url, "/api/online-submit-decide", { jobId: ids[0], action: "confirm" })).status).toBe(400);
       expect((await post(one.url, "/api/online-submit-decide", { jobId: ids[0], action: "invalid" })).status).toBe(400);
       expect((await post(one.url, "/api/online-submit-decide", { jobId: ids[0], action: "confirm" })).status).toBe(200);
@@ -721,6 +1062,9 @@ describe("实验性工作空间接口", () => {
       const zip = await postJson(one.url, "/api/download-selected", { paths: [firstFile.path] });
       expect(zip.status).toBe(200);
       expect(Buffer.from(await zip.arrayBuffer()).subarray(0, 2).toString("ascii")).toBe("PK");
+      const incompleteZip = await postJson(one.url, "/api/download-selected", { paths: [firstFile.path, `${folder}/missing.txt`] });
+      expect(incompleteZip.status).not.toBe(200);
+      expect((await incompleteZip.json()).error).toContain("missing.txt");
       const [firstList, secondList] = await Promise.all([one, two].map(({ url }) => fetch(`${url}/api/materials`).then((response) => response.json())));
       expect(firstList).toHaveLength(1);
       expect(secondList).toHaveLength(1);

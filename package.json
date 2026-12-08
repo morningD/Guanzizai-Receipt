@@ -1,19 +1,21 @@
 {
   "name": "ecnu-receipt-desk",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "dev:local": "vite --host 127.0.0.1 --port 8030 --strictPort",
     "build": "tsc -b && vite build",
-    "check": "tsc -b --pretty false",
+    "check": "tsc -b --force --pretty false",
     "test": "vitest run",
     "test:watch": "vitest",
     "preview": "vite preview",
     "build:portable-preview": "vite build --mode portable && vite build --mode portable --ssr server/standalone.ts --outDir dist/server",
     "start:portable-preview": "node dist/server/standalone.js",
-    "test:portable-preview": "node scripts/smoke-portable-preview.mjs"
+    "test:portable-preview": "node scripts/smoke-portable-preview.mjs",
+    "perf:recognition": "vitest run --config evals/recognition-perf.config.ts",
+    "perf:report": "node scripts/perf-recognition.mjs"
   },
   "dependencies": {
     "@opentelemetry/api": "1.10.0",

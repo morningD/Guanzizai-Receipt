@@ -113,7 +113,7 @@ export const EXPENSE_TAXONOMY: ExpenseTaxonomyEntry[] = [
   { id: "travel-insurance", label: "旅行保险费", category: "差旅", scope: "差旅与会议", keywords: ["旅行保险", "保险发票"], evidence: "按实际发生提供保险发票" },
   // 低值易耗设备在云服务之前匹配：随身WiFi/移动WiFi 是硬件，避免被云服务的裸 wifi 关键词吃掉。
   { id: "low-value-gear", label: "低值易耗设备", category: "低值易耗品", scope: "日常", keywords: ["随身wifi", "移动wifi", "5g随身", "转接头", "充电器", "扩展坞", "移动硬盘", "台灯", "u盘", "数据线", "读卡器", "鼠标垫", "插线板"], evidence: "非上海监制发票须配购买截图（与金额无关，上海监制可免）；单笔费用金额 ≥ CNY 1,000 须支付记录；递交财务前先在 elab 提交材料易耗品低值品报账（整单 ≥ CNY 10,000 须装备处审批），凭通过的报账单报销；同类批量 ≥ CNY 30,000 视同固定资产，改走设备申购", ruleTags: ["online-purchase"], elab: ELAB_PREAPPROVALS["zcgl-cl"] },
-  { id: "ai-subscription", label: "AI 订阅费", category: "AI 订阅", scope: "日常", keywords: ["chatgpt", "openai", "claude", "anthropic"], evidence: "订阅收据/发票与支付记录", ruleTags: ["cloud-service"], elab: ELAB_PREAPPROVALS["wxzc-csf"] },
+  { id: "ai-subscription", label: "AI 订阅费", category: "AI 订阅", scope: "日常", keywords: ["chatgpt", "openai", "claude", "anthropic", "google ai", "gemini"], evidence: "订阅收据/发票与支付记录", ruleTags: ["cloud-service"], elab: ELAB_PREAPPROVALS["wxzc-csf"] },
   { id: "cloud-service", label: "云服务费", category: "云服务", scope: "日常", keywords: ["六六云", "云服务", "cloud", "vpn", "wifi", "aws", "azure", "阿里云", "腾讯云", "digitalocean", "vultr", "linode", "hetzner"], evidence: "账单/发票与支付记录", ruleTags: ["cloud-service"], elab: ELAB_PREAPPROVALS["wxzc-csf"] },
   { id: "local-ride-hailing", label: "市内网约车费", category: "市内交通", scope: "日常", keywords: ["滴滴", "网约车", "行程单"], evidence: "发票与行程单成对" },
   // 出租车费用类型已移除：上传的打车发票（含票面写「出租车」的网约出租车）一律按 local-ride-hailing 处理；纸质出租车发票走线下财务

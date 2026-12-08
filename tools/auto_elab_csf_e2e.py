@@ -294,6 +294,38 @@ async def upload_attachments(st, body, page, context, paths):
     log(f"附件完成 {ok} 份")
 
 
+EDIT_URL_JS = r"""(billNo) => {
+  const rows = [...document.querySelectorAll('tr')].filter(row =>
+    [...row.querySelectorAll('a')].some(a => a.textContent.trim() === billNo));
+  if (rows.length !== 1 || !rows[0].innerText.includes('填写中')) return '';
+  const box = rows[0].querySelector('input[type=checkbox]');
+  if (!box || typeof editRecord !== 'function') return '';
+  document.querySelectorAll('input[type=checkbox]').forEach(input => { input.checked = false; });
+  box.checked = true;
+  let url = '';
+  const original = window.showModalDialog;
+  try { window.showModalDialog = (value) => { url = value; }; editRecord(); }
+  finally { window.showModalDialog = original; }
+  return url;
+}"""
+
+
+async def wait_csf_edit_frame(page, timeout=30):
+    """系统编辑入口打开 frameset；真实表单在其子 frame 中。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for frame in page.frames:
+            if '/bzgl/bzd/bzdxx_EditPage.jsp' not in frame.url:
+                continue
+            try:
+                if await frame.evaluate("() => document.readyState !== 'loading' && !!document.getElementById('btnPutAuditing') && typeof myaudit === 'function'"):
+                    return frame
+            except Exception:
+                pass
+        await asyncio.sleep(0.4)
+    raise TimeoutError("eLab 编辑表单或提交控件未就绪")
+
+
 async def submit_bill(st, page, context, bill_no: str) -> bool:
     """提交审核：编辑页点原生 #btnPutAuditing（myaudit 校验链 → putAuditing 表单提交）。
     dialog 全自动应答（alert accept / confirm accept）；成功判定 = 列表状态含「审核」；失败重试一次。"""
@@ -310,20 +342,15 @@ async def submit_bill(st, page, context, bill_no: str) -> bool:
             body = next((f for f in page.frames if f.name == "BodyFrame"), None)
             if body is None:
                 return False
-            # 先确保在列表页（从首页/其他页直接反查会找不到）
+            # 从列表的原生编辑入口取得系统生成的带校验参数的地址。
             await body.evaluate("() => location.href = '/wxzc/bzgl/bzd/ListPage.jsp?zclx=CSF&role=ptyh&fromzclx=FUWU&sumZclx=CSMX&sqjsbh=03110'")
-            await asyncio.sleep(6)
-            body = next((f for f in page.frames if f.name == "BodyFrame"), None)
-            if body is None:
-                return False
-            wid = await body.evaluate("(no) => { for (const a of document.querySelectorAll('a')) { if ((a.textContent || '').includes(no)) { const m = (a.getAttribute('href') || '').match(/\\d{12,}/); return m ? m[0] : ''; } } return ''; }", bill_no)
-            if not wid:
-                log("FAIL: 列表未找到该单，无法提交")
-                return False
-            # 编辑页必须带 zclxbh/sumZclx（HC 协议 v2 同款：缺参页面字段不齐，提交流程异常）
-            await body.evaluate("(w) => location.href = '/wxzc/bzgl/bzd/bzdxx_EditPage.jsp?wid=' + w + '&zclxbh=CSF&sumZclx=CSMX'", wid)
-            body = await wait_body(page, "document.getElementById('btnPutAuditing') && typeof myaudit === 'function'")
-            await asyncio.sleep(4)  # settle：老系统按钮绑定晚于 DOM（HC RC1 教训）
+            body = await wait_body(page, "document.querySelector('input[name=\"zclxid\"]') && typeof editRecord === 'function'")
+            edit_url = await body.evaluate(EDIT_URL_JS, bill_no)
+            if not edit_url:
+                raise RuntimeError(f"列表未找到唯一的填写中草稿 {bill_no}，未提交")
+            await body.evaluate("url => location.href = url", edit_url)
+            body = await wait_csf_edit_frame(page)
+            log("已通过 eLab 编辑入口打开草稿，提交控件就绪")
             await body.click("#btnPutAuditing")
             log("已点提交审核，等待回执 …")
             await page.wait_for_timeout(12000)
@@ -344,15 +371,18 @@ async def submit_bill(st, page, context, bill_no: str) -> bool:
             except Exception:
                 pass
 
-    for round_no in (1, 2):
+    try:
         if await attempt():
             log(f"提交成功（弹窗回执: {' | '.join(dialog_log[-3:]) or '无'}）")
             log("##ELABSUBMITTED##")
             return True
-        log(f"WARN: 第 {round_no} 次提交未确认成功（弹窗: {' | '.join(dialog_log[-3:]) or '无'}）")
-        await page.wait_for_timeout(5000)
+        log("WARN: 未确认提交结果，请先在 eLab 核对单据状态，避免重复提交")
+    except Exception:
+        await st.dump("submit_failed")
+        raise
     await st.dump("submit_failed")
     return False
+
 
 
 async def main():
@@ -420,7 +450,11 @@ async def main():
 
         # 单号回读：表单 BZDBH 或 alert 弹窗（保存成功通常提示）
         dialog_note = []
-        page.on("dialog", lambda d: (dialog_note.append(d.message), asyncio.ensure_future(d.dismiss())))
+        def save_dialog_handler(dialog):
+            dialog_note.append(dialog.message)
+            asyncio.ensure_future(dialog.dismiss())
+
+        page.on("dialog", save_dialog_handler)
         bill_no = ""
         deadline = time.time() + 15
         while time.time() < deadline and not bill_no:
@@ -431,6 +465,7 @@ async def main():
                 except Exception:
                     pass
             await asyncio.sleep(0.5)
+        page.remove_listener("dialog", save_dialog_handler)
         if bill_no:
             log(f"##BILL##{bill_no}")
             if auto_submit:

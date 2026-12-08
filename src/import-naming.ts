@@ -43,7 +43,7 @@ export function goodsNameFromFilename(name: string, requirementLabel = ""): stri
   const billNoLike = /^[A-Z]{2,6}\d{6,}$/;
   const amountLike = /^(CNY|USD|SGD|EUR|JPY|HKD)[\d.]+$/i;
   const candidates = /^\d{4}-\d{2}-\d{2}$/.test(parts[0] ?? "") ? parts.slice(2) : parts.slice(1);
-  return candidates.find((part) => part && part !== requirementLabel && !generic.test(part) && !billNoLike.test(part) && !amountLike.test(part) && !/^(?:[1-9]|1[0-2])月付款$/.test(part) && part.length <= 10) ?? "";
+  return candidates.find((part) => part && part !== requirementLabel && !generic.test(part) && !billNoLike.test(part) && !amountLike.test(part) && !/^(?:[1-9]|1[0-2])月付款$/.test(part) && part.length <= 40) ?? "";
 }
 
 /**
@@ -59,7 +59,7 @@ export function automaticClassificationName(label: string, info: ClassificationN
   const safeCurrency = /^(CNY|USD|SGD|EUR|THB)$/i.test(info.currency ?? "") ? info.currency!.toUpperCase() : "";
   const amountPart = numericAmount && safeCurrency ? `${safeCurrency}${numericAmount}` : "";
   const safeNote = info.note ? filenamePart(info.note).slice(0, 24) : "";
-  const candidateGoodsName = info.goodsName ? filenamePart(info.goodsName).slice(0, 12) : "";
+  const candidateGoodsName = info.goodsName ? filenamePart(info.goodsName).slice(0, 40) : "";
   const safeGoodsName = candidateGoodsName === safeLabel || /^(支付凭证|支付记录|发票|收据|账单|截图)$/.test(candidateGoodsName) ? "" : candidateGoodsName;
   const paymentDate = validPaymentDate(info.paymentDate);
   const paymentMonth = paymentDate ? `${Number(paymentDate.slice(5, 7))}月付款` : "";

@@ -93,7 +93,7 @@ function allowedProgramPath(name: string, parts: string[], directory: boolean) {
       || directory && dependency.startsWith(relative + "/"));
   }
   if (directory) {
-    return ["dist", "dist/assets", "dist/server", "dist/server/assets", "tools", "treasury_research", "licenses"].includes(name);
+    return ["dist", "dist/assets", "dist/server", "dist/server/assets", "tools", "treasury_research", "templates", "licenses"].includes(name);
   }
   if (schoolFiles.includes(name) || name === "licenses/licenses.json" || /^licenses\/[A-Za-z0-9@_.-]+\.txt$/.test(name)) return true;
   return ["package.json", "dist/index.html", "dist/server/standalone.js"].includes(name)
@@ -206,6 +206,15 @@ export function createAppUpdateHandler(options: Options = {}, onEvent?: (event: 
       response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
       response.end(JSON.stringify(data));
     };
+    if (request.method === "GET") {
+      try {
+        const release = await findRelease(options.request ?? fetch);
+        send(200, { available: Boolean(release && newer(release.version, options.version ?? currentVersion)), version: release?.version ?? null });
+      } catch (error) {
+        send(502, { error: error instanceof Error ? error.message : "检查更新失败。" });
+      }
+      return;
+    }
     if (request.method !== "POST") {
       send(405, { error: "请使用更新按钮检查版本。" });
       return;

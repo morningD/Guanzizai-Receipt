@@ -1,4 +1,5 @@
 /** 页面调试日志，以及前后端共享的脱敏诊断事件白名单。 */
+import { backgroundBusinessEvents, businessOperations, workspaceBusinessEvents } from "./business-log";
 
 export type TraceLevel = "debug" | "info" | "warn" | "error";
 
@@ -21,9 +22,11 @@ export type TraceEntry = {
   parentSpanId?: string;
   inputCount?: number;
   processedCount?: number;
+  failedCount?: number;
+  concurrencyLimit?: number;
   addedCount?: number;
   removedCount?: number;
-  failureCategory?: "missing_input" | "unavailable" | "incomplete" | "timeout" | "authentication" | "unknown";
+  failureCategory?: "missing_input" | "unavailable" | "incomplete" | "timeout" | "authentication" | "invalid_input" | "permission_denied" | "conflict" | "unknown";
   discoveryResult?: "resolved" | "timeout" | "invalid_address" | "unavailable";
   /** 结构化补充（序列化截断存储，仅调试用途）。 */
   data?: unknown;
@@ -36,6 +39,9 @@ const entries: TraceEntry[] = [];
 let nextId = 1;
 let version = 0;
 const listeners = new Set<() => void>();
+let traceSink: ((entry: TraceEntry) => void) | undefined;
+
+export function setTraceSink(sink: ((entry: TraceEntry) => void) | undefined) { traceSink = sink; }
 
 const emit = () => {
   version += 1;
@@ -47,6 +53,7 @@ export function trace(entry: Omit<TraceEntry, "id" | "t"> & { t?: number }): Tra
   entries.push(full);
   if (entries.length > MAX_ENTRIES) entries.splice(0, entries.length - MAX_ENTRIES);
   emit();
+  try { traceSink?.(full); } catch { /* 日志不可影响业务 */ }
   return full;
 }
 
@@ -86,10 +93,13 @@ export const diagnosticRoutes = new Set([
 export const diagnosticEvents: Record<string, readonly string[]> = {
   ui: ["render-error", "window-error", "unhandled-rejection"],
   ai: ["classify.done", "backend-test.failed"],
-  classify: ["started", "rules-completed", "ai-completed", "saved", "completed", "failed", "missing-input", "no-materials", "incomplete-result"],
+  classify: ["started", "rules-completed", "ai-completed", "saved", "completed", "failed", "missing-input", "no-materials", "incomplete-result", "file-completed", "file-failed"],
   "line-move": ["archive", "restore", "submit", "archive-failed", "restore-failed", "submit-failed"],
   import: ["started", "completed", "duplicate", "failed"],
   matching: ["links-changed"],
+  "model-state": ["stale-merge-fail"],
+  "receipt-lines": ["stale-snapshot-merged", "elab-bill-misplaced-stripped", "elab-bill-restored"],
+  labor: ["auto-generated", "auto-generate-failed", "roster-saved", "roster-save-failed", "generated", "generate-failed", "confirmed", "confirmation-cancelled", "confirm-failed", "enabled", "disabled", "settings-failed"],
   span: ["receipt.classification", "receipt.classification.ai", "receipt.treasury.poll", "receipt.online-submit", "receipt.elab-hc", "receipt.elab-csf"],
   "evidence-search": ["ai-degraded", "linked"],
   treasury: ["poll.start", "poll.done", "poll.failed"],
@@ -97,9 +107,13 @@ export const diagnosticEvents: Record<string, readonly string[]> = {
   update: ["check-started", "current", "unavailable", "development", "pending", "check-failed", "applied", "failed"],
   print: ["lp.submit", "lp.fail", "lp.done", "lp.lost", "lp.unconfirmed"],
   "online-submit": ["start", "failed", "stopped", "awaiting", "submitted", "withdrawn", "bill-registered", "bill-unregistered", "bill-registration-failed", "bill-unregistration-failed"],
-  "elab-hc": ["start", "failed", "stopped", "draft_saved", "submitted", "status-synced", "bill-registered", "bill-registration-failed"],
-  "elab-csf": ["start", "failed", "stopped", "draft_saved", "submitted", "bill-registered", "bill-registration-failed"],
+  "elab-hc": ["start", "failed", "stopped", "draft_saved", "submitted", "status-synced", "bill-registered", "bill-registration-failed", "auto-synced", "auto-sync-failed", "bill-removed", "amount-realigned", "bill-printed", "bill-discovered"],
+  "elab-csf": ["start", "failed", "stopped", "draft_saved", "submitted", "bill-registered", "bill-registration-failed", "auto-synced", "auto-sync-failed"],
 };
+
+for (const [, , scope, event] of businessOperations) diagnosticEvents[scope] = [...(diagnosticEvents[scope] ?? []), event];
+for (const [scope, event] of backgroundBusinessEvents) diagnosticEvents[scope] = [...(diagnosticEvents[scope] ?? []), event];
+diagnosticEvents.workspace = workspaceBusinessEvents.map(([event]) => event);
 
 export const diagnosticHeader = "X-Receipt-Operation-Id";
 export const diagnosticLimit = 200;
@@ -122,6 +136,8 @@ export type DiagnosticEvent = {
   parentSpanId?: string;
   inputCount?: number;
   processedCount?: number;
+  failedCount?: number;
+  concurrencyLimit?: number;
   addedCount?: number;
   removedCount?: number;
   failureCategory?: TraceEntry["failureCategory"];
@@ -135,7 +151,7 @@ export function isRoutineModelRequest(input: { scope: string; event: string; sta
 /** Construct a new object from approved values only. Never serialize source text, paths, or payloads. */
 export function diagnosticEvent(input: unknown): DiagnosticEvent | null {
   if (!input || typeof input !== "object") return null;
-  const { t, level, scope, event, operationId, status, durationMs, exitCode, traceId, spanId, parentSpanId, inputCount, processedCount, addedCount, removedCount, failureCategory } = input as Partial<DiagnosticEvent>;
+  const { t, level, scope, event, operationId, status, durationMs, exitCode, traceId, spanId, parentSpanId, inputCount, processedCount, failedCount, concurrencyLimit, addedCount, removedCount, failureCategory } = input as Partial<DiagnosticEvent>;
   if (typeof t !== "number" || !Number.isSafeInteger(t) || t <= 0 || t > 8.64e15
     || (level !== "debug" && level !== "info" && level !== "warn" && level !== "error")
     || typeof scope !== "string" || typeof event !== "string") return null;
@@ -154,11 +170,15 @@ export function diagnosticEvent(input: unknown): DiagnosticEvent | null {
   if (scope === "classify") {
     if (typeof inputCount === "number" && Number.isInteger(inputCount) && inputCount >= 0 && inputCount <= 20) result.inputCount = inputCount;
     if (typeof processedCount === "number" && Number.isInteger(processedCount) && processedCount >= 0 && processedCount <= 20) result.processedCount = processedCount;
+    if (typeof failedCount === "number" && Number.isInteger(failedCount) && failedCount >= 0 && failedCount <= 20) result.failedCount = failedCount;
+    if (typeof concurrencyLimit === "number" && Number.isInteger(concurrencyLimit) && concurrencyLimit >= 1 && concurrencyLimit <= 20) result.concurrencyLimit = concurrencyLimit;
     if (failureCategory && ["missing_input", "unavailable", "incomplete", "timeout", "authentication", "unknown"].includes(failureCategory)) result.failureCategory = failureCategory;
   }
+  if (businessOperations.some(([, , s, e]) => s === scope && e === event) && failureCategory && ["invalid_input", "authentication", "permission_denied", "unavailable", "conflict", "unknown"].includes(failureCategory)) result.failureCategory = failureCategory;
   if (scope === "matching" && event === "links-changed") {
     if (typeof addedCount === "number" && Number.isInteger(addedCount) && addedCount >= 0 && addedCount <= 100_000) result.addedCount = addedCount;
     if (typeof removedCount === "number" && Number.isInteger(removedCount) && removedCount >= 0 && removedCount <= 100_000) result.removedCount = removedCount;
   }
+  if (scope === "receipt-lines" && event === "added" && typeof addedCount === "number" && Number.isInteger(addedCount) && addedCount >= 0 && addedCount <= 100_000) result.addedCount = addedCount;
   return result;
 }

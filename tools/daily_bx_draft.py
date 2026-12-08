@@ -10,6 +10,8 @@ import sys
 import time
 
 from receipt_runtime import DATA_ROOT, launch_chromium, school_session
+from finance_submission import prepare_verified_draft, click_submit_once, wait_submit_completion
+from travel_navigation import install_native_dialog_handler
 
 ROOT = str(DATA_ROOT)
 sys.path.insert(0, os.path.join(ROOT, 'DF'))
@@ -23,21 +25,32 @@ FINANCE_ATTACHMENT_LIMIT = 80
 CURRENT_PAGE = None  # 异常兜底截图用（main 里赋值）
 os.makedirs(LOG, exist_ok=True)
 
-def current_folder(title_hint: str = ''):
-    """从权威源（receipt-lines）取票据集当前 folder（撤回/移动后路径会变）。
-    优先按 title 精确匹配（9 月集/拆分集各有目录），回退历史硬编码 id。"""
-    import urllib.request
-    with urllib.request.urlopen('http://127.0.0.1:8030/api/receipt-lines', timeout=10) as r:
-        doc = json.load(r)
-    hint = (title_hint or '').strip()
-    if hint:
-        for line in doc.get('lines', []):
-            if line.get('title') == hint:
-                return os.path.join(ROOT, line['folder'])
-    for line in doc.get('lines', []):
-        if line.get('id') == 'daily-2026-07':
-            return os.path.join(ROOT, line['folder'])
-    raise SystemExit('票据集不存在')
+def current_folder(title_hint: str = '', line_id: str = ''):
+    """从当前工作空间的数据目录按票据集 ID 读取目录，不依赖本机 HTTP 端口。"""
+    from pathlib import Path
+    root = Path(ROOT).resolve()
+    try:
+        doc = json.loads((root / 'data' / 'receipt-lines.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError('无法读取当前工作空间的票据集数据') from exc
+    lines = doc.get('lines', [])
+    if line_id:
+        matches = [line for line in lines if line.get('id') == line_id]
+    elif title_hint.strip():
+        matches = [line for line in lines if line.get('title') == title_hint.strip()]
+    else:
+        matches = [line for line in lines if line.get('id') == 'daily-2026-07']
+    if len(matches) != 1:
+        raise RuntimeError('当前工作空间中未找到唯一的目标票据集，请刷新后重试')
+    folder = matches[0].get('folder')
+    if not isinstance(folder, str) or not folder:
+        raise RuntimeError('目标票据集没有有效目录')
+    candidate = (root / folder).resolve()
+    material_root = (root / '01_报销材料').resolve()
+    if not candidate.is_relative_to(material_root) or not candidate.is_dir():
+        raise RuntimeError('目标票据集目录不存在或不属于当前工作空间')
+    return str(candidate)
+
 CLOSE_JS = """() => { let n = 0; for (const d of document.querySelectorAll('.ui-dialog')) { if (d.offsetParent !== null) { const c = d.querySelector('.ui-dialog-titlebar-close'); if (c) { c.click(); n++; } } } return n; }"""
 CLICK_TEXT_JS = """(t) => {
     const norm = (s) => (s || '').replace(/\\s/g, '');
@@ -65,6 +78,46 @@ CONFIRM_LOOSE_JS = """(labels) => {
     return 'nf';
 }"""
 DISPATCH_POOL_JS = """() => { let el = document.getElementById('resultBX_02_2__title'); if (!el) return 'nf'; const o = { bubbles: true, cancelable: true, view: window }; el.dispatchEvent(new MouseEvent('mousedown', o)); el.dispatchEvent(new MouseEvent('mouseup', o)); el.dispatchEvent(new MouseEvent('click', o)); return 'dispatched'; }"""
+
+# 财务发票池金额字段可能带千位分隔符；只读取总金额列，不能在整行做子串匹配。
+POOL_COUNTS_JS = r"""(targets) => {
+  const grid = document.getElementById('gridWF_YBX_53');
+  if (!grid) return { counts: {}, rows: -1, identifying: -1 };
+  const counts = {};
+  let rows = 0;
+  for (const tr of grid.querySelectorAll('tr[id]')) {
+    const cell = tr.querySelector('[aria-describedby="gridWF_YBX_53_t.tk_total_amt"]');
+    if (!cell) continue;
+    rows += 1;
+    const text = (cell.textContent || '').replace(/[,，\s]/g, '');
+    if (!/^\d+(?:\.\d{1,2})?$/.test(text)) continue;
+    const amount = Number(text).toFixed(2);
+    if (targets.includes(amount)) counts[amount] = (counts[amount] || 0) + 1;
+  }
+  const m = (document.body.innerText || '').match(/(\d+)张发票正在识别中/);
+  return { counts, rows, identifying: m ? +m[1] : 0 };
+}"""
+
+POOL_SELECT_JS = r"""(targets) => {
+  const grid = document.getElementById('gridWF_YBX_53');
+  if (!grid) return 0;
+  const needed = {};
+  for (const amount of targets) needed[amount] = (needed[amount] || 0) + 1;
+  let selected = 0;
+  for (const rid of jQuery(grid).jqGrid('getDataIDs')) {
+    const row = document.getElementById(rid);
+    const cell = row?.querySelector('[aria-describedby="gridWF_YBX_53_t.tk_total_amt"]');
+    const text = (cell?.textContent || '').replace(/[,，\s]/g, '');
+    if (!/^\d+(?:\.\d{1,2})?$/.test(text)) continue;
+    const amount = Number(text).toFixed(2);
+    const box = row.querySelector('input[type=checkbox]');
+    if (needed[amount] > 0 && box) {
+      if (!box.checked) box.click();
+      needed[amount] -= 1; selected += 1;
+    } else if (box?.checked) box.click();
+  }
+  return selected;
+}"""
 
 # 市内交通 14 张发票（金额关键词用于池内勾选匹配）
 # 识别/勾选的目标金额：从 config 发票文件名提取（规范命名 CNYxxx），不再硬编码单一组（2026-09-19 低耗组实证教训）
@@ -122,7 +175,7 @@ async def main():
             with open(sys.argv[_i + 1], encoding='utf-8') as f:
                 cfg = json.load(f)
     global FOLDER
-    FOLDER = current_folder(str(cfg.get('title') or cfg.get('summary') or ''))
+    FOLDER = current_folder(str(cfg.get('title') or ''), str(cfg.get('lineId') or ''))
     say(0, '票据集目录', folder=os.path.relpath(FOLDER, ROOT), mode=mode)
     # TARGETS（识别/勾选目标金额）从 config 发票文件名提取：规范命名 CNY\d+\.\d{2}
     import re as _re
@@ -168,6 +221,7 @@ async def main():
             await page.evaluate("""() => { const a = Array.from(document.querySelectorAll('a'))
                 .find(a => a.textContent.trim() === '智能报销' && (a.href || '').includes('navToPrj')); if (a) a.click(); }""")
         ybx = await pi.value
+        install_native_dialog_handler(ybx, lambda kind, message: say(16, '财务原生弹窗', type=kind, message=message))
         global CURRENT_PAGE
         CURRENT_PAGE = ybx
         await ybx.wait_for_load_state('domcontentloaded')
@@ -353,20 +407,7 @@ async def main():
                     if (g) { try { jQuery(g).jqGrid('setGridParam', { rowNum: 200 }); jQuery(g).trigger('reloadGrid'); } catch (e) {} }
                 }""")
                 await ybx.wait_for_timeout(2500)
-                return await ybx.evaluate("""(targets) => {
-                    const grid = document.getElementById('gridWF_YBX_53');
-                    if (!grid) return { counts: {}, rows: -1, identifying: -1 };
-                    const uq = Array.from(new Set(targets));
-                    const counts = {};
-                    for (const tr of grid.querySelectorAll('tr[id]')) {
-                        const t = tr.textContent || '';
-                        for (const amt of uq) {
-                            if (t.includes(amt)) { counts[amt] = (counts[amt] || 0) + 1; break; }
-                        }
-                    }
-                    const m = (document.body.innerText || '').match(/(\\d+)张发票正在识别中/);
-                    return { counts, rows: grid.querySelectorAll('tr[id]').length, identifying: m ? +m[1] : 0 };
-                }""", TARGETS)
+                return await ybx.evaluate(POOL_COUNTS_JS, TARGETS)
 
             def hit_of(state):
                 if not state or state.get('rows', -1) < 0:
@@ -447,6 +488,8 @@ async def main():
                         idle += 1
                     if i % 3 == 0:
                         say(5, '识别观察', hit=f"{h}/{len(TARGETS)}", identifying=state['identifying'])
+                    if h == len(TARGETS):
+                        break
                     if idle >= 9 and state['identifying'] == 0:
                         break
                 return state
@@ -484,6 +527,15 @@ async def main():
                 await browser.close()
                 return
 
+            # 同金额在池中超过需要张数时，不能仅凭金额猜测要选哪张。
+            ambiguous = {amount: state['counts'].get(amount, 0) for amount, needed in need_ctr.items()
+                         if state['counts'].get(amount, 0) > needed}
+            if ambiguous:
+                say(5, '同金额发票无法区分', amounts=ambiguous,
+                    result='FAIL 发票池存在额外的同金额票据，请核对后重试', abort=True)
+                await browser.close()
+                return
+
             # 勾选发票 → 前往报销（先拉大每页行数：池列表分页时 getDataIDs 只返回当前页，
             # 2026-10-13 九月集 47 张实证只勾到当前页 13 张，其余 34 张留在池里）
             await ybx.evaluate("""() => {
@@ -492,24 +544,13 @@ async def main():
                 try { jQuery(grid).jqGrid('setGridParam', { rowNum: 200 }); jQuery(grid).trigger('reloadGrid'); } catch (e) {}
             }""")
             await ybx.wait_for_timeout(4000)
-            await ybx.evaluate("""(targets) => {
-                const grid = document.getElementById('gridWF_YBX_53');
-                if (!grid) return;
-                for (const rid of jQuery(grid).jqGrid('getDataIDs')) {
-                    const tr = document.getElementById(rid);
-                    const t = tr ? (tr.textContent || '') : '';
-                    if (targets.some((x) => t.includes(x))) {
-                        const cb = tr.querySelector('input[type=checkbox]');
-                        if (cb && !cb.checked) cb.click();
-                    }
-                }
-            }""", TARGETS)
+            await ybx.evaluate(POOL_SELECT_JS, TARGETS)
             await ybx.wait_for_timeout(2000)
             sel = await ybx.evaluate("() => { const m = (document.body.innerText || '').match(/已选 (\\d+) 张/); return m ? +m[1] : 0; }")
             say(6, '勾选', selected=sel)
             await snap('6.1')
             # 勾选张数断言（2026-10-15 实证：池识别部分失败时只勾到 25/47 仍继续开单——错误单据必须当场拦截）
-            if sel and sel != len(files):
+            if sel != len(files):
                 say(6, '勾选张数不符', selected=sel, expected=len(files), result=f'FAIL 池中可勾发票不足（{sel}/{len(files)}），中止开单——请检查发票池识别状态', abort=True)
                 await ybx.screenshot(path=os.path.join(LOG, f'daily_sel_mismatch_{stamp}.png'), full_page=True)
                 await browser.close()
@@ -930,106 +971,48 @@ async def main():
                 await browser.close()
                 return
             amount_ok = True
-        print(f"##BILL##{bill_no or ''}", flush=True)
+        if not bill_no:
+            bill_from_form = re.search(r'报销单号[：:]\s*(4\d{6})', form_text_snapshot)
+            if bill_from_form:
+                bill_no = bill_from_form.group(1)
+        if bill_no:
+            print(f"##BILL##{bill_no}", flush=True)
 
         # ===== N. 自动提交申请（autoSubmit：观自在全自动递交）=====
-        # 四重校验（单号/金额/摘要/项目）全过才点「提交申请」；任一不过或未开 autoSubmit → 停在草稿（人工确认）。
+        # 校验单号、金额和项目；摘要以财务系统实际值为准。
         if not cfg.get('autoSubmit'):
             say(13, '草稿已保存（停在草稿阶段）', billNo=bill_no, expected=expected, autoSubmit=False)
         else:
-            check_base = f"{form_text_snapshot}\n{all_text}"
-            bill_from_form = re.search(r'报销单号[：:]\s*(4\d{6})', form_text_snapshot)
-            if bill_from_form and not bill_no:
-                bill_no = bill_from_form.group(1)
-            summary_ok = not cfg.get('summary') or str(cfg['summary']) in check_base
-            project_ok = not cfg.get('projectId') or str(cfg['projectId']) in check_base
-            bill_ok = bool(bill_no) and bool(re.match(r'4\d{6}', str(bill_no)))
-            checks = {'bill': bill_ok, 'amount': amount_ok, 'summary': summary_ok, 'project': project_ok}
-            if not all(checks.values()):
-                say(13, '四重校验未全过，停在草稿', billNo=bill_no, **checks)
-                await ybx.screenshot(path=os.path.join(LOG, f'daily_autosubmit_blocked_{stamp}.png'), full_page=True)
+            bill_ok = bool(bill_no) and bool(re.fullmatch(r'4\d{6}', str(bill_no)))
+            if not bill_ok or not expected or not amount_ok:
+                say(13, '草稿校验失败', billNo=bill_no, amount=amount_ok, result='FAIL 单号或金额未确认', abort=True)
                 await browser.close()
-                return
-            say(13, '草稿已保存（四重校验通过，继续提交）', billNo=bill_no, expected=expected, **checks)
-            # 提交协议（auto_bx_e2e_full 金标准）：草稿箱选行 → 点工具栏「修改」进编辑页 → 主 frame 的「提交申请」（按钮只在编辑页出现）
-            # 保存后页面停在单据确认视图——先 reload 回智能报销首页才有「草稿」入口
-            await ybx.reload(wait_until='domcontentloaded')
-            await ybx.wait_for_timeout(6000)
-            await ybx.evaluate(CLOSE_JS)
-            await ybx.evaluate(CLICK_TEXT_JS, '草稿')
-            await ybx.wait_for_timeout(6000)
-            sel = 'nf'
-            for _ in range(8):
-                sel = await ybx.evaluate("""(bill) => {
-                    for (const tr of document.querySelectorAll('tr[id]')) {
-                        if ((tr.textContent || '').includes(bill)) {
-                            const chk = tr.querySelector('input[type=radio], input[type=checkbox]');
-                            if (chk) { chk.click(); return 'selected'; }
-                        }
-                    }
-                    return 'no-row';
-                }""", str(bill_no))
-                if sel == 'selected':
-                    break
-                await ybx.wait_for_timeout(2500)
-            mod = 'nf'
-            for _ in range(10):
-                mod = await ybx.evaluate("""() => { const b = Array.from(document.querySelectorAll('button')).find(e => e.offsetParent !== null && e.getAttribute('btnname') === '修改'); if (b) { b.click(); return 'clicked'; } return 'nf'; }""")
-                if mod == 'clicked':
-                    break
-                await ybx.wait_for_timeout(2500)
-            say(16, '进单据修改', mod=mod)
-            say(16, '进单据修改', mod=mod)
-            # 等表单 iframe（bx_dtl）出现（轮询 25s）
-            for _ in range(50):
-                if any('bx_dtl' in f.url for f in ybx.frames):
-                    break
-                await ybx.wait_for_timeout(500)
-            await ybx.wait_for_timeout(3000)
-            sv = 'nf'
-            for f in ybx.frames:
-                try:
-                    sv = await asyncio.wait_for(f.evaluate("""() => {
-                        const b = Array.from(document.querySelectorAll('button')).find(e => e.offsetParent !== null && e.getAttribute('btnname') === '提交申请');
-                        if (!b) return 'no-btn';
-                        const o = { bubbles: true, cancelable: true, view: window };
-                        b.dispatchEvent(new MouseEvent('mousedown', o));
-                        b.dispatchEvent(new MouseEvent('mouseup', o));
-                        b.dispatchEvent(new MouseEvent('click', o));
-                        b.click();
-                        if (typeof jQuery !== 'undefined') { try { jQuery(b).trigger('click'); } catch (e) {} }
-                        return 'dispatched';
-                    }"""), 5)
-                    if sv == 'dispatched':
-                        break
-                except Exception:
-                    pass
-            # 提交可能触发多级弹窗（确认/提交辅助信息），逐个消化
-            for _ in range(10):
-                await ybx.wait_for_timeout(2500)
-                c = await ybx.evaluate(CONFIRM_LOOSE_JS, ['确 定', '确定', '确认', '继 续', '继续'])
-                if c == 'nf':
-                    break
-            # 提交成功判定：全部报销单里该单号行状态已非「草稿」
-            done = False
-            st = '?'
-            for _ in range(3):
-                await ybx.reload(wait_until='domcontentloaded')
-                await ybx.wait_for_timeout(6000)
-                await ybx.evaluate(CLOSE_JS)
-                await ybx.evaluate("""() => { const els = Array.from(document.querySelectorAll('span, a, div')).filter(e => e.offsetParent !== null && (e.textContent || '').trim() === '全部报销单'); if (!els.length) return 'nf'; els[0].click(); return 'ok'; }""")
-                await ybx.wait_for_timeout(6000)
-                st = await ybx.evaluate("""(bill) => { for (const tr of document.querySelectorAll('tr[id]')) { const t = (tr.textContent || ''); if (t.includes(bill)) return /草稿/.test(t) ? 'still-draft' : 'state-changed'; } return 'no-row'; }""", str(bill_no))
-                if st == 'state-changed':
-                    done = True
-                    break
-                await ybx.wait_for_timeout(4000)
+                raise RuntimeError('单号或金额未确认，未提交')
+            try:
+                verified = await prepare_verified_draft(ybx, str(bill_no), str(expected), str(cfg.get('projectId') or ''), CLICK_TEXT_JS, CLOSE_JS)
+                say(16, '重新打开并核对草稿', billNo=bill_no, amount=verified['amount'], summary=verified['summary'], result='READY')
+            except Exception as error:
+                say(16, '草稿核对失败', billNo=bill_no, result=f'FAIL {str(error)[:160]}', abort=True)
+                await browser.close()
+                raise
+            try:
+                await click_submit_once(ybx)
+                sv = 'dispatched'
+                await ybx.screenshot(path=os.path.join(LOG, f'daily_submit_after_{stamp}.png'), full_page=True)
+            except Exception as error:
+                say(16, '提交按钮失败', billNo=bill_no, result=f'FAIL {str(error)[:160]}', abort=True)
+                await browser.close()
+                raise
+            # 等待财务系统对同一单号显示提交完成；处理中绝不刷新或重试。
+            st = await wait_submit_completion(ybx, str(bill_no))
+            done = st == 'completed'
             say(16, '提交申请', bill=bill_no, submit=sv, done=done, state=st)
             await ybx.screenshot(path=os.path.join(LOG, f'daily_submitted_{stamp}.png'), full_page=True)
             if sv != 'dispatched' or not done:
-                say(16, '提交申请失败（单据停留在草稿，请人工提交）', submit=sv, state=st)
+                say(16, '提交申请失败', submit=sv, state=st,
+                    result='FAIL 未能确认提交成功，请核对财务系统中的原单状态', abort=True)
                 await browser.close()
-                return
+                raise RuntimeError(f"自动提交未确认成功：单号 {bill_no}，财务回读状态 {st}")
             print('##SUBMITTED##1', flush=True)
             say(17, '日常报销已自动提交申请', billNo=bill_no)
             await browser.close()

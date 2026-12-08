@@ -1,5 +1,5 @@
 /** 前端调试日志：基于统一 trace 模型的薄封装（兼容旧 appLog 签名）+ 全局 fetch 追踪。 */
-import { diagnosticHeader, trace } from "./trace";
+import { diagnosticHeader, setTraceSink, trace } from "./trace";
 
 export type LogLevel = "info" | "warn" | "error";
 
@@ -17,6 +17,14 @@ export function installFetchTracing() {
   window.addEventListener("error", () => trace({ level: "error", scope: "ui", event: "window-error" }));
   window.addEventListener("unhandledrejection", () => trace({ level: "error", scope: "ui", event: "unhandled-rejection" }));
   const original = window.fetch.bind(window);
+  let windowStarted = Date.now();
+  let errorCount = 0;
+  setTraceSink((entry) => {
+    if (entry.scope !== "ui" || entry.level !== "error" || !["render-error", "window-error", "unhandled-rejection"].includes(entry.event)) return;
+    if (Date.now() - windowStarted >= 60_000) { windowStarted = Date.now(); errorCount = 0; }
+    if (errorCount++ >= 10) return;
+    void original("/api/client-log", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ event: entry.event }) }).catch(() => undefined);
+  });
   window.fetch = async (...args: Parameters<typeof window.fetch>) => {
     const started = performance.now();
     const input = args[0];

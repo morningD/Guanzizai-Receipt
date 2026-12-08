@@ -54,7 +54,7 @@ export type ReceiptStatus =
 
 export type CurrencyCode = "CNY" | "USD" | "SGD" | "AED" | "THB" | "EUR" | "JPY" | "HKD" | "GBP";
 
-export type FlightSegment = { from?: string; to?: string; travelDate?: string; flightNumber?: string };
+export type FlightSegment = { from?: string; to?: string; travelDate?: string; flightNumber?: string; departureTime?: string; arrivalTime?: string };
 
 export type ReceiptMeta = {
   category?: ReceiptCategory;
@@ -80,6 +80,9 @@ export type ReceiptMeta = {
   classificationReason?: string;
   classificationSource?: "manual";
   feeScheduleReferencedAt?: string;
+  /** 科研说明绑定的 CSF 单号及是否已插入项目负责人签名。 */
+  relatedCsfBillNo?: string;
+  researchNoteSigned?: boolean;
 };
 
 export type ClassificationAssignment = {
@@ -218,6 +221,8 @@ export type ElabBillRecord = {
   expenseIds: string[];
   /** 报账单金额（元）；与覆盖费用合计对照防漏报。 */
   amountCny?: number;
+  /** 实际提交时的明细快照，避免后续汇率变化影响配套说明。 */
+  detailSnapshot?: Array<{ expenseId?: string; merchant?: string; occurredAt?: string; paidCurrency?: string; paidAmount?: number; rateDate?: string; rateValue?: string; dj?: string; zj?: string; bz?: string; sl?: string }>;
   submittedAt?: string;
   approvedAt?: string;
   /** 审核链：经费负责人审批（常规品目自批）/ 实验室与装备处审批（非常规品目人工审）——sync 回填 */
@@ -261,6 +266,7 @@ export type ExpenseLine = {
   submittedAt?: string;
   /** 票据簿归档操作的时间戳（ISO 8601）。 */
   archivedAt?: string;
+  archivedFromStatus?: "active" | "submitted";
   /** 最近一次从归档区还原的时间，以及当时的归档时间（如有）。 */
   lastArchiveRestore?: { archivedAt?: string; restoredAt: string };
   status: "active" | "submitted" | "archived";
