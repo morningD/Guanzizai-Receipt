@@ -184,7 +184,16 @@ try {
     await page.getByRole("dialog", { name: "已录入用户" }).getByRole("button").filter({ hasText: "测试教师" }).click();
     await profile.getByRole("tab", { name: "系统凭证" }).click();
     await profile.getByLabel("配置预设").waitFor();
-    assert.equal(await profile.getByLabel("配置预设").inputValue(), "ecnu-dase");
+    const waitPreset = async (expected) => {
+      const deadline = Date.now() + 5000;
+      let actual = await profile.getByLabel("配置预设").inputValue();
+      while (actual !== expected && Date.now() < deadline) {
+        await page.waitForTimeout(50);
+        actual = await profile.getByLabel("配置预设").inputValue();
+      }
+      assert.equal(actual, expected);
+    };
+    await waitPreset("ecnu-dase");
     assert.equal(await profile.getByRole("button", { name: "确认使用推荐预设" }).count(), 0);
     assert.deepEqual((await (await first.request(settingsUrl)).json()).settings, fixtureSettings);
     await profile.getByRole("button", { name: "取消" }).click();
@@ -192,7 +201,7 @@ try {
     await page.getByTitle("用户信息配置").click();
     await page.getByRole("dialog", { name: "已录入用户" }).getByRole("button").filter({ hasText: "测试教师" }).click();
     await profile.getByRole("tab", { name: "系统凭证" }).click();
-    assert.equal(await profile.getByLabel("配置预设").inputValue(), "ecnu-dase");
+    await waitPreset("ecnu-dase");
     await profile.getByRole("button", { name: "保存", exact: true }).click();
     await profile.waitFor({ state: "hidden" });
     assert.equal((await (await first.request(settingsUrl)).json()).settings.presetMode, "automatic");

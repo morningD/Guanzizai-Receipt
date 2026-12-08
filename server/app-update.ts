@@ -7,7 +7,6 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { openPromise } from "yauzl";
 import { appDependencies, checkedUpdateRoot, pendingDirectory } from "../scripts/portable/update-layout.mjs";
-import schoolFiles from "../scripts/portable/school-runtime.json";
 import { version as currentVersion } from "../package.json";
 
 const repository = "morningD/Guanzizai-Receipt";
@@ -95,10 +94,13 @@ function allowedProgramPath(name: string, parts: string[], directory: boolean) {
   if (directory) {
     return ["dist", "dist/assets", "dist/server", "dist/server/assets", "tools", "treasury_research", "templates", "licenses"].includes(name);
   }
-  if (schoolFiles.includes(name) || name === "licenses/licenses.json" || /^licenses\/[A-Za-z0-9@_.-]+\.txt$/.test(name)) return true;
+  if (name === "licenses/licenses.json" || /^licenses\/[A-Za-z0-9@_.-]+\.txt$/.test(name)) return true;
   return ["package.json", "dist/index.html", "dist/server/standalone.js"].includes(name)
     || /^dist\/assets\/[^/]+\.(?:js|css|svg|png|woff2)$/.test(name)
-    || /^dist\/server\/assets\/[^/]+\.js$/.test(name);
+    || /^dist\/server\/assets\/[^/]+\.js$/.test(name)
+    || /^tools\/[A-Za-z0-9_.-]+\.(?:py|ps1|txt)$/.test(name)
+    || /^treasury_research\/[A-Za-z0-9_.-]+\.py$/.test(name)
+    || /^templates\/[A-Za-z0-9_.-]+\.(?:docx|xlsx)$/.test(name);
 }
 
 async function extract(archive: string, destination: string, version: string, runtimeCompatibility: string) {
@@ -138,7 +140,7 @@ async function extract(archive: string, destination: string, version: string, ru
   const descriptor = JSON.parse(await readFile(path.join(destination, "package.json"), "utf8")) as { version?: string; type?: string; runtimeCompatibility?: string };
   if (descriptor.runtimeCompatibility !== runtimeCompatibility) throw new Error("该版本需要新版启动器或运行环境，请使用完整 ZIP。");
   if (descriptor.version !== version || descriptor.type !== "module"
-    || schoolFiles.some((file) => !names.has(file.toLowerCase()))
+    || !names.has("tools/receipt_runtime.py")
     || !names.has("licenses/licenses.json")
     || !lstatSync(path.join(destination, "dist", "index.html"), { throwIfNoEntry: false })?.isFile()
     || !lstatSync(path.join(destination, "dist", "server", "standalone.js"), { throwIfNoEntry: false })?.isFile()) {

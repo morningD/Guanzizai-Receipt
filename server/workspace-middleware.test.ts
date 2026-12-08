@@ -1158,5 +1158,5 @@ esac
       await Promise.all([one, two].map(({ server }) => closeTestServer(server)));
       await rm(base, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 });

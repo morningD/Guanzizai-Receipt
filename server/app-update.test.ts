@@ -182,12 +182,31 @@ test("哈希错误、越界文件或数据目录重叠时不替换现有程序",
     const overlapRequest = fakeRelease();
     await expect(createAppUpdater({ ...base, dataRoot: path.join(install, "app"), request: overlapRequest })()).rejects.toThrow("重叠");
     expect(overlapRequest).toHaveBeenCalledTimes(1);
-    const missingScript = Object.fromEntries(Object.entries(code).filter(([file]) => file !== "tools/fetch_budget.py"));
+    const missingScript = Object.fromEntries(Object.entries(code).filter(([file]) => file !== "tools/receipt_runtime.py"));
     await expect(createAppUpdater({ ...base, request: fakeRelease(fixtureZip(missingScript)) })())
       .rejects.toThrow("缺少程序文件");
+    for (const badFile of ["tools/unexpected.json", "templates/evil.exe", "tools/nested/extra.py"]) {
+      await expect(createAppUpdater({ ...base, request: fakeRelease(fixtureZip({ ...code, [badFile]: "reject" })) })())
+        .rejects.toThrow("不允许");
+    }
 
     expect(await snapshot(install)).toEqual(snapshotBefore);
     expect(await readdir(install)).not.toContain(pendingDirectory);
+  });
+});
+
+test("未来版本增删校内脚本与模板时可直接应用内更新", async () => {
+  await workspace(async (install, data) => {
+    const nextCode = Object.fromEntries(Object.entries(code).filter(([file]) => file !== "tools/fetch_budget.py"));
+    nextCode["tools/future_helper.py"] = "# new school script";
+    nextCode["templates/future-template.docx"] = "new template fixture";
+
+    expect(await createAppUpdater({ installRoot: install, dataRoot: data, request: fakeRelease(fixtureZip(nextCode)) })())
+      .toEqual({ status: "pending", version: "0.2.0" });
+    expect(await applyPreparedUpdate(install, data)).toBe(true);
+    expect(await readFile(path.join(install, "app", "tools", "future_helper.py"), "utf8")).toBe("# new school script");
+    expect(await readFile(path.join(install, "app", "templates", "future-template.docx"), "utf8")).toBe("new template fixture");
+    expect(await readdir(path.join(install, "app", "tools"))).not.toContain("fetch_budget.py");
   });
 });
 
