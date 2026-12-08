@@ -32,6 +32,7 @@ npm run build:portable-preview
 | `src/` | React 界面、票据模型、分类与配对规则 |
 | `server/` | 本机服务、材料与设置接口、更新和诊断 |
 | `tools/`、`treasury_research/` | 华师大系统集成和财务状态工具 |
+| `templates/` | 国外 AI 科研用途说明空白 Word 模板 |
 | `scripts/portable/` | 启动、数据目录和更新相关脚本 |
 | `docs/` | 用户指南、版本说明与开发文档 |
 
