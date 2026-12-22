@@ -30,7 +30,7 @@ from pathlib import Path
 
 from playwright.async_api import async_playwright
 
-from receipt_runtime import DATA_ROOT, launch_chromium, school_session, windows_school_credentials, workspace_school_credentials
+from receipt_runtime import DATA_ROOT, budget_filename, launch_chromium, school_session, windows_school_credentials, workspace_school_credentials
 
 ROOT = DATA_ROOT
 ELAB_DIR = ROOT / "elab_research"
@@ -485,7 +485,7 @@ async def main() -> int:
         if not resume_wid:
             # ⑤ 经费来源交叉验证：必须命中项目预算表（直接经费），间接经费拒跑
             if jfly:
-                budget_file = ROOT / "data" / "budgets" / f"{jfly}.json"
+                budget_file = ROOT / "data" / "budgets" / budget_filename(jfly)
                 if not budget_file.exists():
                     await st.dump("jfly_not_in_budgets")
                     raise RuntimeError(

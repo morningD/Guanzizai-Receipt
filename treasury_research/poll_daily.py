@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-每日财务状态轮询：查询旧系统（历史+在途）报销单，更新票据簿模型中已登记单号的状态。
+财务状态查询：查询财务系统报销单，更新票据簿模型中已登记单号的状态。
 
 设计：
 - 只更新已登记 treasuryBillNo 的票据集（不自动新增匹配——对齐仍走 apply_alignment.py 人工确认）
@@ -8,13 +8,15 @@
 - 在途单出现新匹配候选时只提示，不写入
 - 幂等：无变化不动模型文件
 
-可定时调用（--cron 时静默跳过无变化）。
+当前页面通过工作空间绑定的手动刷新调用。--cron 是旧版定时任务的兼容参数；
+旧 LaunchAgent 未绑定多用户身份，不应在多用户环境中直接启用。
 """
 
 import argparse
 import asyncio
 import json
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -139,18 +141,39 @@ async def query_allbills(context, page) -> list[dict]:
             await page.evaluate("""() => { const a = Array.from(document.querySelectorAll('a')).find(a => a.textContent.trim() === '智能报销' && (a.href || '').includes('navToPrj')); if (a) a.click(); }""")
         ybx = await pi.value
     except Exception as exc:
-        print(f"[allbills] 智能报销 tab 打开失败: {exc}", flush=True)
-        return []
+        raise RuntimeError("智能报销页面打开失败") from exc
     try:
         ybx.on("dialog", lambda d: asyncio.ensure_future(d.accept()))
-        await ybx.wait_for_timeout(9000)
+        await ybx.wait_for_function("""() => Array.from(document.querySelectorAll('.ui-dialog')).some(d => d.offsetParent !== null && d.innerText.includes('真实性')) || Array.from(document.querySelectorAll('span,a,div')).some(e => e.offsetParent !== null && (e.textContent || '').trim() === '全部报销单')""", timeout=30000)
         await ybx.evaluate("""() => { const d = Array.from(document.querySelectorAll('.ui-dialog')).find(x => x.offsetParent !== null && x.innerText.includes('真实性')); if (d) { const b = Array.from(d.querySelectorAll('button')).find(e => e.textContent.trim() === '确认'); if (b) b.click(); } }""")
-        await ybx.wait_for_timeout(2000)
-        clicked = await ybx.evaluate("""() => { const els = Array.from(document.querySelectorAll('span, a, div')).filter(e => e.offsetParent !== null && (e.textContent || '').trim() === '全部报销单'); if (!els.length) return 'nf'; els[0].click(); return 'ok'; }""")
+        await ybx.wait_for_function("""() => !Array.from(document.querySelectorAll('.ui-dialog')).some(d => d.offsetParent !== null && d.innerText.includes('真实性'))""", timeout=15000)
+        await ybx.wait_for_function("""() => Array.from(document.querySelectorAll('span,a,div')).some(e => e.offsetParent !== null && (e.textContent || '').trim() === '全部报销单')""", timeout=30000)
+        await ybx.evaluate("""() => {
+            window.__receiptAllBillsLoad = 'pending';
+            const attach = () => {
+                const g = document.getElementById('gridWF_YBX_101');
+                if (!g || !window.jQuery) return false;
+                jQuery(g).off('.receiptAllBills')
+                  .on('jqGridLoadComplete.receiptAllBills', () => window.__receiptAllBillsLoad = 'complete')
+                  .on('jqGridLoadError.receiptAllBills', () => window.__receiptAllBillsLoad = 'error');
+                return true;
+            };
+            if (!attach()) {
+                const observer = new MutationObserver(() => { if (attach()) observer.disconnect(); });
+                observer.observe(document.documentElement, { childList: true, subtree: true });
+            }
+        }""")
+        async with ybx.expect_response(lambda response: '/YBX/commonQuery_doQuery.action' in response.url and response.request.method == 'POST', timeout=30000) as pending:
+            clicked = await ybx.evaluate("""() => { const els = Array.from(document.querySelectorAll('span, a, div')).filter(e => e.offsetParent !== null && (e.textContent || '').trim() === '全部报销单'); if (!els.length) return 'nf'; els[0].click(); return 'ok'; }""")
         if clicked == "nf":
-            print("[allbills] 全部报销单入口未找到", flush=True)
-            return []
-        await ybx.wait_for_timeout(6000)
+            raise RuntimeError("全部报销单入口未找到")
+        response = await pending.value
+        if not response.ok:
+            raise RuntimeError("全部报销单查询失败")
+        await response.body()
+        await ybx.wait_for_function("() => window.__receiptAllBillsLoad === 'complete' || window.__receiptAllBillsLoad === 'error'", timeout=30000)
+        if await ybx.evaluate("() => window.__receiptAllBillsLoad") != 'complete':
+            raise RuntimeError("全部报销单表格加载失败")
         rows = await ybx.evaluate("""() => Array.from(document.querySelectorAll('tr[id]')).filter(tr => tr.offsetParent !== null).map(tr => ({
             cells: Array.from(tr.cells).map(td => (td.textContent || '').trim()),
             project: tr.querySelector('td[aria-describedby$="_uni_prj_code"], td[aria-describedby$="_prj_code"]')?.textContent?.trim() || '',
@@ -185,8 +208,7 @@ async def query_allbills(context, page) -> list[dict]:
             bills.append({"billNo": no, "status": status, "amount": amount, "projectCode": project_code, "appliedAt": "", "remark": "", "reimburser": "", "postedAt": "", "voucherNo": "", "inFlight": True, "source": "allbills"})
         return bills
     except Exception as exc:
-        print(f"[allbills] 查询失败: {exc}", flush=True)
-        return []
+        raise RuntimeError("智能报销全部报销单查询未完成") from exc
     finally:
         try:
             await ybx.close()
@@ -194,17 +216,24 @@ async def query_allbills(context, page) -> list[dict]:
             pass
 
 async def poll(only_registered: bool = True) -> dict:
+    timings = {}
+    async def measured(name, operation):
+        start = time.perf_counter()
+        try:
+            return await operation()
+        finally:
+            timings[name] = round((time.perf_counter() - start) * 1000)
     async with async_playwright() as p:
         browser = await launch_chromium(p, channel="chrome", headless=True)
         context = await browser.new_context(storage_state=str(SESSION_PATH) if SESSION_PATH.exists() else None)
         page = await context.new_page()
-        await ensure_login(context, page)
-        frame = await open_history_grid(page)
-        history_bills = await query_history(frame, page)
-        inflight_frame = await open_inflight_grid(page)
-        bills = await query_inflight(inflight_frame)
+        await measured("login", lambda: ensure_login(context, page))
+        frame = await measured("history_open", lambda: open_history_grid(page))
+        history_bills = await measured("history_query", lambda: query_history(frame, page))
+        inflight_frame = await measured("inflight_open", lambda: open_inflight_grid(page))
+        bills = await measured("inflight_query", lambda: query_inflight(inflight_frame))
         # 第三个数据面：智能报销平台全部报销单（协同审批中等状态只在这里可见）；history 的凭证/入账字段优先
-        allbills = await query_allbills(context, page)
+        allbills = await measured("allbills", lambda: query_allbills(context, page))
         await browser.close()
         by_no: dict[str, dict] = {}
         for b in allbills:
@@ -251,7 +280,7 @@ async def poll(only_registered: bool = True) -> dict:
         with POLL_LOG.open("a") as log:
             log.write(json.dumps({"at": datetime.now().isoformat(timespec="seconds"), "changed": changed_sets}, ensure_ascii=False) + "\n")
 
-    return {"totalBills": len(bills), "changedSets": changed_sets, "unregisteredHits": unregistered_hits}
+    return {"totalBills": len(bills), "changedSets": changed_sets, "unregisteredHits": unregistered_hits, "timingsMs": timings}
 
 
 def main() -> None:
@@ -267,7 +296,7 @@ def main() -> None:
             print(f"  候选: {hit['title']} <- {hit['billNo']} {hit['status']}", flush=True)
     elif args.summary_json:
         changed = {entry["billNo"] for entry in result["changedSets"]}
-        print(json.dumps({"changedBills": len(changed)}), flush=True)
+        print(json.dumps({"changedBills": len(changed), "timingsMs": result["timingsMs"]}), flush=True)
     else:
         print(json.dumps(result, ensure_ascii=False, indent=1))
 

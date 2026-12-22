@@ -423,9 +423,17 @@ describe("实验性工作空间接口", () => {
       const before = used.length;
       expect((await post(one.url, "/api/ai-traffic-note", { backend: "api", profileId: "user-b", context: "不应发送" })).status).toBe(403);
       expect(used).toHaveLength(before);
-      const tested = await post(one.url, "/api/ai-backend-test-stream", { backend: "api", model: "model-fixture" });
+      const initialHealth = await Promise.all([one, two].map(async ({ url }) => (await (await fetch(`${url}/api/ai-health`)).json()).status));
+      expect(initialHealth).toEqual(["unknown", "unknown"]);
+      const tested = await post(one.url, "/api/ai-backend-test-stream", { backend: "api", model: "model-fixture", baseUrl: `http://127.0.0.1:${address.port}/v1` });
       expect(tested.status).toBe(200);
       expect(await tested.text()).toContain('"key":"vision"');
+      const healthOne = await (await fetch(`${one.url}/api/ai-health`)).json();
+      const healthTwo = await (await fetch(`${two.url}/api/ai-health`)).json();
+      expect(["success", "failed"]).toContain(healthOne.status);
+      expect(healthTwo.status).toBe("unknown");
+      await post(one.url, "/api/ai-settings", { backend: "off", model: "", apiBaseUrl: "" });
+      expect((await (await fetch(`${one.url}/api/ai-health`)).json()).status).toBe("unconfigured");
       expect(used.filter((value) => value === "Bearer ai-scope-key-0").length).toBeGreaterThanOrEqual(3);
       expect(used.filter((value) => value === "Bearer ai-scope-key-1").length).toBeGreaterThanOrEqual(2);
     } finally {
@@ -691,13 +699,15 @@ esac
       expect((await post(two.url, "/api/online-submit-decide", { jobId: ids[0], action: "confirm" })).status).toBe(400);
       expect((await post(one.url, "/api/online-submit-decide", { jobId: ids[0], action: "invalid" })).status).toBe(400);
       expect((await post(one.url, "/api/online-submit-decide", { jobId: ids[0], action: "confirm" })).status).toBe(200);
-      let saved = false;
+      let submitted: { state?: string } = {};
       for (let attempt = 0; attempt < 500; attempt++) {
-        const model = JSON.parse(await readFile(path.join(roots[0], "data", "reimbursement-model.json"), "utf8"));
-        if (model.sets[0].treasuryBillNo === "1234567") { saved = true; break; }
+        submitted = await (await fetch(`${one.url}/api/online-submit-status?jobId=${ids[0]}`)).json();
+        if (submitted.state === "submitted" || submitted.state === "failed") break;
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
-      expect(saved).toBe(true);
+      expect(submitted.state).toBe("submitted");
+      const submittedModel = JSON.parse(await readFile(path.join(roots[0], "data", "reimbursement-model.json"), "utf8"));
+      expect(submittedModel.sets[0]).toMatchObject({ treasuryBillNo: "1234567", status: "submitted" });
       expect(JSON.parse(await readFile(path.join(roots[1], "data", "reimbursement-model.json"), "utf8")).sets[0].treasuryBillNo).toBeUndefined();
       expect(await readFile(path.join(roots[0], "spawn-test"), "utf8")).toContain("user-a|submit-a");
       expect(await readFile(path.join(roots[1], "spawn-test"), "utf8")).toContain("user-b|submit-b");

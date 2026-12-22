@@ -28,6 +28,8 @@ const eventNames: Record<string, string> = {
   "span.receipt.online-submit": "线上递交步骤结束", "span.receipt.elab-hc": "资产入账步骤结束", "span.receipt.elab-csf": "服务费报账步骤结束",
   "evidence-search.ai-degraded": "费用清单 AI 排序不可用", "evidence-search.linked": "已引用费用清单",
   "treasury.poll.start": "开始刷新财务状态", "treasury.poll.done": "财务状态刷新完成", "treasury.poll.failed": "财务状态刷新失败", "print.lp.submit": "打印任务已提交", "print.lp.fail": "打印任务失败",
+  "treasury.poll.stage.login": "财务系统登录", "treasury.poll.stage.history_open": "打开历史报销单", "treasury.poll.stage.history_query": "查询历史报销单", "treasury.poll.stage.inflight_open": "打开在途报销单", "treasury.poll.stage.inflight_query": "读取在途报销单", "treasury.poll.stage.allbills": "查询智能报销单",
+  "budget.refresh.stage.login": "预算查询登录", "budget.refresh.stage.project_list": "读取预算项目列表", "budget.refresh.stage.select": "选择预算项目", "budget.refresh.stage.table": "读取项目预算表", "budget.refresh.stage.return": "返回预算项目列表",
   "print.lp.done": "打印任务完成", "print.lp.lost": "未找到打印任务", "print.lp.unconfirmed": "打印结果待确认",
   "online-submit.start": "开始线上递交", "online-submit.failed": "线上递交失败", "online-submit.stopped": "线上递交已停止",
   "online-submit.awaiting": "线上递交等待确认", "online-submit.submitted": "线上递交完成", "online-submit.bill-registered": "已登记报销单",

@@ -4,11 +4,12 @@ import re
 from decimal import Decimal, InvalidOperation
 
 
-def install_native_dialog_handler(page, log):
+def install_native_dialog_handler(page, log, should_accept=None):
     """Handle native dialogs on the actual finance popup, not only its opener."""
     def on_dialog(dialog):
         log(dialog.type, dialog.message[:160])
-        asyncio.create_task(dialog.accept())
+        accept = should_accept is None or should_accept(dialog.type, dialog.message)
+        asyncio.create_task(dialog.accept() if accept else dialog.dismiss())
     page.on('dialog', on_dialog)
 
 

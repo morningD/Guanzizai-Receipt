@@ -22,6 +22,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from playwright.async_api import async_playwright
@@ -89,7 +90,7 @@ def credentials() -> tuple[str, str]:
 
 async def ensure_login(context, page) -> None:
     await page.goto(HOME_URL, wait_until="domcontentloaded", timeout=30000)
-    await page.wait_for_timeout(3000)
+    await page.wait_for_function("() => location.hostname.includes('sso.ecnu.edu.cn') || typeof window.navToPrj === 'function'", timeout=30000)
     if "sso.ecnu.edu.cn" not in page.url:
         return
     user, password = credentials()
@@ -97,9 +98,10 @@ async def ensure_login(context, page) -> None:
     await page.get_by_role("textbox", name="username").fill(user)
     await page.get_by_role("textbox", name="password").fill(password)
     await page.get_by_role("button", name="Sign In").click()
-    await page.wait_for_timeout(5000)
-    if "sso.ecnu.edu.cn" in page.url:
-        sys.exit("SSO 登录失败（可能需要验证码），请人工登录后重试")
+    try:
+        await page.wait_for_function("() => !location.hostname.includes('sso.ecnu.edu.cn') && typeof window.navToPrj === 'function'", timeout=30000)
+    except Exception as exc:
+        raise RuntimeError("SSO 登录未完成（可能需要验证码），请人工登录后重试") from exc
     SESSION_PATH.parent.mkdir(parents=True, exist_ok=True)
     await context.storage_state(path=str(SESSION_PATH))
 
@@ -108,33 +110,73 @@ async def open_grid(page, node: str, title: str, form_marker: str):
     """导航到 预约报销 → 指定功能页，返回内容 frame。
     openExternal 偶发静默失败（子系统未初始化完），失败时回退到点击左侧菜单。"""
     await page.evaluate("navToPrj('WF_YB6')")
-    await page.wait_for_timeout(6000)
-    main2 = next(f for f in page.frames if "main2.jsp" in f.url)
+    deadline = time.monotonic() + 30
+    main2 = None
+    while time.monotonic() < deadline:
+        main2 = next((f for f in page.frames if "main2.jsp" in f.url), None)
+        if main2:
+            try:
+                if await main2.evaluate("() => typeof window.$?.page?.openExternal === 'function'"):
+                    break
+            except Exception:
+                pass
+        await asyncio.sleep(0.1)
+    else:
+        raise RuntimeError("预约报销导航未就绪")
+
+    async def find_frame(timeout=15):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            for frame in page.frames:
+                try:
+                    if form_marker in (await frame.content())[:120000]:
+                        return frame
+                except Exception:
+                    continue
+            await asyncio.sleep(0.1)
+        return None
+
+    async def dispatch_open(fallback=False):
+        if fallback:
+            return await main2.evaluate("""title => {
+                const el = Array.from(document.querySelectorAll('a, span')).find(e => (e.textContent || '').trim() === title);
+                if (!el) return false;
+                el.click(); return true;
+            }""", title)
+        await main2.evaluate(f"$.page.openExternal('WF_YB6','{node}','{title}')")
+        return True
+
+    async def open_and_wait(fallback=False):
+        if node != "5215":
+            return await dispatch_open(fallback)
+        async with page.expect_response(lambda response: "/WF_YB6/commonQuery_doQuery.action" in response.url and response.request.method == "POST", timeout=12000) as pending:
+            if not await dispatch_open(fallback):
+                raise RuntimeError("在途报销单入口未找到")
+        response = await pending.value
+        if not response.ok:
+            raise RuntimeError("在途报销单查询失败")
+        await response.body()
+        return True
+
     for attempt in range(3):
         try:
-            await main2.evaluate(f"$.page.openExternal('WF_YB6','{node}','{title}')")
-        except Exception:
-            pass
-        await page.wait_for_timeout(5000)
-        for frame in page.frames:
-            try:
-                if form_marker in (await frame.content())[:120000]:
-                    return frame
-            except Exception:
-                continue
+            await open_and_wait()
+        except Exception as exc:
+            if node == "5215":
+                try:
+                    await open_and_wait(fallback=True)
+                except Exception as fallback_exc:
+                    raise RuntimeError("在途报销单未确认查询完成") from fallback_exc
+        frame = await find_frame(2 if node != "5215" else 15)
+        if frame:
+            if node == "5215":
+                await frame.wait_for_function("""() => { const g=document.getElementById('gridWF_YB6_110'); const l=document.getElementById('load_gridWF_YB6_110'); return !!g?.p && (!l || getComputedStyle(l).display==='none'); }""", timeout=15000)
+            return frame
         # 回退：模拟点击左侧菜单项（菜单 li 的 onclick 里最终也调 openExternal，但经过初始化）
-        await main2.evaluate(f"""() => {{
-            for (const el of document.querySelectorAll('a, span')) {{
-                if ((el.textContent || '').trim() === '{title}') {{ el.click(); return; }}
-            }}
-        }}""")
-        await page.wait_for_timeout(5000)
-        for frame in page.frames:
-            try:
-                if form_marker in (await frame.content())[:120000]:
-                    return frame
-            except Exception:
-                continue
+        await open_and_wait(fallback=True)
+        frame = await find_frame()
+        if frame:
+            return frame
     raise RuntimeError(f"未找到{title} frame")
 
 
@@ -192,19 +234,21 @@ async def query_inflight(frame) -> list[dict]:
 
 
 async def query_history(frame, page, start="2020-01-01", end="2099-12-31") -> list[dict]:
+    await frame.evaluate("""() => { const g=document.getElementById('gridWF_YB6_175'); if (!g || !window.jQuery) throw Error('历史报销单表格未就绪'); window.__receiptHistoryLoad='pending'; jQuery(g).off('.receiptHistory').on('jqGridLoadComplete.receiptHistory', () => window.__receiptHistoryLoad='complete').on('jqGridLoadError.receiptHistory', () => window.__receiptHistoryLoad='error'); }""")
     await frame.evaluate("""() => {
         const set = (id, v) => { const el = document.getElementById(id); el.readOnly = false; el.value = v; el.dispatchEvent(new Event('change', {bubbles:true})); };
         set('formWF_YB6_4351_t-start_date', '%s');
         set('formWF_YB6_4351_t-end_date', '%s');
     }""" % (start, end))
-    await page.wait_for_timeout(400)
     await frame.evaluate("""() => {
         for (const b of document.querySelectorAll('input[type=button], button, a')) {
             const v = (b.value || b.textContent || '').replace(/\\s+/g, '');
             if (v.includes('查询')) { b.click(); return; }
         }
     }""")
-    await page.wait_for_timeout(5000)
+    await frame.wait_for_function("() => window.__receiptHistoryLoad === 'complete' || window.__receiptHistoryLoad === 'error'", timeout=30000)
+    if await frame.evaluate("() => window.__receiptHistoryLoad") != "complete":
+        raise RuntimeError("历史报销单查询失败")
     rows = await frame.evaluate("""() => {
         const grid = document.getElementById('gridWF_YB6_175');
         if (!grid) return [];

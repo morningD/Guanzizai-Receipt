@@ -1146,3 +1146,25 @@ th.budget-code-cell { font: inherit; font-weight: 600; }
 .research-project-options { display: grid; gap: 7px; max-height: 150px; overflow-y: auto; }
 .research-project-options label { display: flex; align-items: flex-start; gap: 6px; color: var(--muted); font-size: 10px; line-height: 1.4; }
 .research-project-options input { margin: 1px 0 0; accent-color: var(--navy); }
+
+/* 识别后端测试结果较多时，整个弹窗在视口内滚动。 */
+.ai-backend-dialog { overflow-y: auto; overscroll-behavior: contain; }
+.ai-backend-dialog .backend-status code { overflow-wrap: anywhere; }
+
+.line-title-edit { display: inline; padding: 0; color: inherit; background: none; border: 0; font: inherit; text-align: left; cursor: text; }
+.line-title-input { max-width: 100%; width: 100%; padding: 2px 4px; font: 19px "Songti SC", STSong, serif; border: 1px solid var(--navy); background: white; }
+
+.line-delete { position: absolute; z-index: 2; right: 0; top: 0; display: grid; place-items: center; width: 12px; height: 12px; padding: 0; border: 0; border-radius: 0; color: white; background: var(--red); cursor: pointer; }
+.line-delete:hover, .line-delete:focus-visible { filter: brightness(.85); }
+.line-delete-backdrop { z-index: 60; }
+.new-line-dialog .line-delete-error { color: var(--red); }
+.line-delete-confirm { padding: 8px 15px; color: white; background: var(--red); border: 0; cursor: pointer; }
+
+@keyframes line-card-fade-in { from { opacity: 0; } to { opacity: 1; } }
+.line-card.is-newly-added { animation: line-card-fade-in 220ms ease-out; }
+@media (prefers-reduced-motion: reduce) { .line-card.is-newly-added { animation: none; } }
+.new-line-name { position: relative; display: block; min-width: 0; }
+.new-line-name input { width: 100%; font: 400 13px Arial, sans-serif; }
+.new-line-name.has-inline-placeholder input { color: transparent; caret-color: var(--ink); }
+.new-line-name-overlay { position: absolute; inset: 1px; display: flex; align-items: center; overflow: hidden; padding: 0 11px; color: var(--ink); font: 400 13px Arial, sans-serif; white-space: pre; pointer-events: none; }
+.new-line-name-placeholder { color: #a19b93; }

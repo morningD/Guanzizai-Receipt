@@ -390,7 +390,7 @@ export function useReceiptStore() {
         const res = await fetch('/api/receipt-lines');
         if (!res.ok) return;
         const body = await res.json() as { lines?: ExpenseLine[]; removedIds?: string[] };
-        if (!Array.isArray(body.lines) || !body.lines.length) return;
+        if (!Array.isArray(body.lines)) return;
         const removedIds = new Set(body.removedIds ?? []);
         serverLineIdsRef.current = new Set(body.lines!.map((l) => l.id));
         setState((current) => {
@@ -438,7 +438,7 @@ export function useReceiptStore() {
           const body = await res.json() as { ok?: boolean; lines?: ExpenseLine[]; removedIds?: string[] };
           const removedIds = new Set(body.removedIds ?? []);
           // 服务端合并（stale-snapshot 防护）后返回权威全集：本地 lines 过旧时对齐（UI 立即反映正确归属）
-          if (body.ok && Array.isArray(body.lines) && body.lines.length) {
+          if (body.ok && Array.isArray(body.lines)) {
             serverLineIdsRef.current = new Set(body.lines!.map((l) => l.id));
             setState((current) => {
               const serverIds = new Set(body.lines!.map((l) => l.id));
@@ -679,6 +679,7 @@ export function useReceiptStore() {
       workflowVersion: workflowForLine({ kind } as ExpenseLine).version,
     };
     setState((current) => ({ ...current, lines: [{ ...line, folder: uniqueLineFolder(line.folder, [...current.lines.map((item) => item.folder), ...materialsRef.current.map((item) => item.path)]) }, ...current.lines] }));
+    return id;
   }, []);
 
   const updateLineStatus = useCallback((lineId: string, status: ExpenseLine["status"]) => {
@@ -701,6 +702,23 @@ export function useReceiptStore() {
   }, []);
 
   /** 切换票据集类型：换用目标类型的标准材料项与分组，并同步 workflowId；已归类的材料文件不动，重新对齐即可。 */
+  const deleteLine = useCallback(async (line: ExpenseLine, beforeRemove?: () => Promise<void>) => {
+    const response = await fetch("/api/delete-receipt-set", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: line.id }) });
+    const body = await response.json() as { error?: string };
+    if (!response.ok) throw new Error(body.error || "删除票据集失败");
+    // 后端已确认删除；动画失败也不得阻止清理本地状态。
+    if (beforeRemove) await beforeRemove().catch(() => undefined);
+    serverLineIdsRef.current.delete(line.id);
+    setState((current) => ({ ...current, lines: current.lines.filter((item) => item.id !== line.id), metadata: Object.fromEntries(Object.entries(current.metadata).filter(([key]) => !key.startsWith(`${line.folder}/`))), requirementOverrides: Object.fromEntries(Object.entries(current.requirementOverrides).filter(([key]) => !key.startsWith(`${line.id}:`))), batches: current.batches.map((batch) => ({ ...batch, receiptPaths: batch.receiptPaths.filter((p) => !p.startsWith(`${line.folder}/`)) })), removedPaths: Object.fromEntries(Object.entries(current.removedPaths ?? {}).filter(([key]) => !key.startsWith(`${line.folder}/`))) }));
+    await refresh();
+  }, [refresh]);
+
+  const renameLine = useCallback((lineId: string, title: string) => {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    setState((current) => ({ ...current, lines: current.lines.map((line) => line.id === lineId ? { ...line, title: trimmed } : line) }));
+  }, []);
+
   const updateLineKind = useCallback((lineId: string, kind: ExpenseLine["kind"]) => {
     setState((current) => {
       const target = current.lines.find((line) => line.id === lineId);
@@ -942,6 +960,8 @@ export function useReceiptStore() {
     updateLineStatus,
     updateLineTreasuryBill,
     updateLineKind,
+    renameLine,
+    deleteLine,
     saveLineDelivery,
     saveLineProject,
     saveLineElabBills,

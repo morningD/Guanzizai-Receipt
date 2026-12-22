@@ -7,6 +7,19 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 DATA_ROOT = Path(os.environ.get("RECEIPT_DATA_ROOT") or APP_ROOT).resolve()
 
 
+def budget_filename(project_id):
+    """完整项目号映射为单个跨平台文件名，保留子项目差异。"""
+    import re
+    from urllib.parse import quote
+
+    if not isinstance(project_id, str) or not project_id.strip() or project_id in ('.', '..') or re.search(r'[\x00-\x1f\x7f]', project_id):
+        raise ValueError("无效的预算项目编号")
+    encoded = quote(project_id, safe="-_.~")
+    if len(encoded) > 240:
+        raise ValueError("预算项目编号过长")
+    return encoded + ".json"
+
+
 async def launch_chromium(playwright, **options):
     executable = os.environ.get("RECEIPT_BROWSER_EXECUTABLE")
     if not executable:

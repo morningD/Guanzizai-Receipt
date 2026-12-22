@@ -12,11 +12,13 @@
 import argparse
 import asyncio
 import json
+import os
 import re
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from receipt_runtime import DATA_ROOT, launch_chromium
+from receipt_runtime import DATA_ROOT, budget_filename, launch_chromium
 
 ROOT = DATA_ROOT
 from ecnu_treasury import STORAGE_PATH, get_credentials, auto_login_and_save  # noqa: E402
@@ -77,7 +79,8 @@ async def login(page):
     await page.goto(TREASURY, wait_until='domcontentloaded')
     if 'login' in page.url or 'sso' in page.url.lower():
         user, pwd = get_credentials()
-        await auto_login_and_save(user, pwd)
+        if not await auto_login_and_save(user, pwd):
+            raise RuntimeError('财务系统登录失败，请检查学校账号')
         return True  # context 需要重建
     return False
 
@@ -86,7 +89,7 @@ async def budget_grid_ready(frame) -> bool:
     try:
         return await frame.evaluate(r"""() => {
             for (const t of document.querySelectorAll('table')) {
-                if (t.rows.length >= 2 && /^[A-Z]\d{2,}$/.test((t.rows[1].cells[0]?.textContent || '').trim())) return true;
+                if (t.offsetParent !== null && t.rows.length >= 2 && /^[A-Z]\d{2,}$/.test((t.rows[1].cells[0]?.textContent || '').trim())) return true;
             }
             return false;
         }""")
@@ -98,7 +101,7 @@ async def list_projects_ready(frame) -> bool:
     try:
         return await frame.evaluate(r"""() => {
             for (const t of document.querySelectorAll('table')) {
-                if (t.rows.length >= 2 && /^\d{5}-\d{6}-\d{5}/.test((t.rows[1].cells[0]?.textContent || '').trim())) return true;
+                if (t.offsetParent !== null && t.rows.length >= 2 && /^\d{5}-\d{6}-\d{5}/.test((t.rows[1].cells[0]?.textContent || '').trim())) return true;
             }
             return false;
         }""")
@@ -112,18 +115,17 @@ async def open_project_list(page):
         .find(a => a.textContent.trim() === '项目管理' && (a.href || '').includes('navToPrj'));
         if (a) a.click(); }""")
     frame = await wait_for_module_frame(page)
-    # frame 就绪时机不稳定：点击与检测合并轮询，直到列表出现
-    async def click_and_check():
+    # 入口可能晚于 frame 就绪；每次点击后等待列表，避免在加载中反复触发请求。
+    for _ in range(3):
         try:
             await frame.evaluate("""() => { const a = Array.from(document.querySelectorAll('a'))
                 .find(a => a.textContent.trim() === '项目查询');
                 if (a) a.click(); }""")
         except Exception:
             pass
-        return await list_projects_ready(frame)
-    if not await wait_until(click_and_check):
-        raise RuntimeError('项目列表加载超时')
-    return frame
+        if await wait_until(lambda: list_projects_ready(frame), timeout_s=5):
+            return frame
+    raise RuntimeError('项目列表加载超时')
 
 
 async def list_project_rows(frame):
@@ -157,25 +159,21 @@ async def list_project_rows(frame):
 
 
 async def select_project(frame, project_id: str):
-    """点击项目行单元格选中。
-
-    列表刚渲染时行点击 handler 可能尚未绑定（老系统 jQuery 延迟绑定），
-    先缓冲再点击，否则会出现"请先选择记录"弹窗且后续流程全部卡死。
-    """
-    await page_wait(frame, 2000)
-    ok = await frame.evaluate(r"""(pid) => {
-        for (const td of document.querySelectorAll('td')) {
-            if (td.children.length === 0 && td.textContent.trim() === pid) { td.click(); return true; }
-        }
-        return false;
-    }""", project_id)
-    if not ok:
-        raise RuntimeError(f'未找到项目行: {project_id}')
-    await page_wait(frame, 500)
-
-
-async def page_wait(frame, ms: int):
-    await frame.page.wait_for_timeout(ms)
+    """等待项目行实际选中；处理页面行渲染早于点击处理器绑定。"""
+    async def select_and_confirm():
+        try:
+            return await frame.evaluate(r"""(pid) => {
+                const td = Array.from(document.querySelectorAll('td')).find(e => e.offsetParent !== null && e.children.length === 0 && e.textContent.trim() === pid);
+                if (!td) return false;
+                const row = td.closest('tr'), grid = row?.closest('table');
+                const selected = () => !!row && (row.getAttribute('aria-selected') === 'true' || (!!row.id && grid?.p?.selrow === row.id));
+                if (!selected()) td.click();
+                return selected();
+            }""", project_id)
+        except Exception:
+            return False
+    if not await wait_until(select_and_confirm):
+        raise RuntimeError('项目行未能确认选中')
 
 
 async def open_budget_table(frame, project_id: str):
@@ -184,30 +182,33 @@ async def open_budget_table(frame, project_id: str):
     老系统坑：列表刚渲染时行点击 handler 可能未绑定，选中失败会弹"请先选择记录"。
     轮询中若发现该弹窗则点确认关闭，重新选中行后再点按钮。
     """
+    requested = False
     async def click_and_check():
+        nonlocal requested
+        if await budget_grid_ready(frame):
+            raw = await scrape_budget_table(frame)
+            if raw.get('title', '').startswith(f'{project_id}-'):
+                return True
         # 关闭可能的"请先选择记录"弹窗
         try:
-            await frame.evaluate("""() => { const b = Array.from(document.querySelectorAll('button'))
-                .find(b => b.textContent.trim() === '确认');
-                if (b) b.click(); }""")
+            dismissed = await frame.evaluate("""() => { const d = Array.from(document.querySelectorAll('.ui-dialog, [role=dialog]')).find(e => e.offsetParent !== null && e.innerText.includes('请先选择记录')); const b = d && Array.from(d.querySelectorAll('button')).find(e => e.textContent.trim() === '确认'); if (!b) return false; b.click(); return true; }""")
+            if dismissed:
+                requested = False
         except Exception:
             pass
-        # 重新选中项目行（handler 可能首轮未绑定）
-        try:
-            await frame.evaluate("""(pid) => { for (const td of document.querySelectorAll('td')) {
-                if (td.children.length === 0 && td.textContent.trim() === pid) { td.click(); break; } } }""", project_id)
-        except Exception:
-            pass
-        await asyncio.sleep(0.2)
-        try:
-            await frame.evaluate(r"""() => { const b = Array.from(document.querySelectorAll('button'))
-                .find(b => b.textContent.includes('预算表（含子项目）'));
-                if (b) b.click(); }""")
-        except Exception:
-            pass
-        return await budget_grid_ready(frame)
+        if not requested:
+            await select_project(frame, project_id)
+            requested = await frame.evaluate("""() => { const b = Array.from(document.querySelectorAll('button')).find(e => e.offsetParent !== null && e.textContent.includes('预算表（含子项目）')); if (!b) return false; b.click(); return true; }""")
+        return False
     if not await wait_until(click_and_check):
         raise RuntimeError('预算表加载超时（含选中重试）')
+
+
+async def back_to_list(frame):
+    """返回项目列表并确认列表重新加载，不能将上一项目的数据当成下一项目。"""
+    clicked = await frame.evaluate("""() => { const b = Array.from(document.querySelectorAll('button')).find(e => e.offsetParent !== null && e.textContent.trim() === '返回'); if (!b) return false; b.click(); return true; }""")
+    if not clicked or not await wait_until(lambda: list_projects_ready(frame)):
+        raise RuntimeError('返回项目列表失败')
 
 
 async def scrape_budget_table(frame) -> dict:
@@ -262,7 +263,7 @@ def normalize_budget(raw: dict, project_id: str, project_info: dict | None = Non
             'balance': parse_amount(cell(raw['iBalance'])),
             'executionRate': parse_rate(cell(raw['iRate'])),
         })
-    delivery_config_path = OUTPUT_DIR / f"{project_id}.json"
+    delivery_config_path = OUTPUT_DIR / budget_filename(project_id)
     preserved_cfg = {}
     try:
         if delivery_config_path.exists():
@@ -284,18 +285,25 @@ def normalize_budget(raw: dict, project_id: str, project_info: dict | None = Non
 
 
 async def fetch_all(only_keyword: str = '') -> list[dict]:
+    async def measured(stage, operation):
+        started = time.perf_counter()
+        try:
+            return await operation()
+        finally:
+            print('##BUDGET_TIMING##' + json.dumps({'stage': stage, 'durationMs': round((time.perf_counter() - started) * 1000)}), flush=True)
+
     async with async_playwright() as p:
         browser = await launch_chromium(p, headless=True)
         ctx = await browser.new_context(storage_state=str(STORAGE_PATH) if STORAGE_PATH.exists() else None)
         page = await ctx.new_page()
-        if await login(page):
+        if await measured('login', lambda: login(page)):
             await browser.close()
             browser = await launch_chromium(p, headless=True)
             ctx = await browser.new_context(storage_state=str(STORAGE_PATH))
             page = await ctx.new_page()
             await page.goto(TREASURY, wait_until='domcontentloaded')
 
-        frame = await open_project_list(page)
+        frame = await measured('project_list', lambda: open_project_list(page))
         projects = await list_project_rows(frame)
         print(f'项目列表 {len(projects)} 条')
         targets = [pr for pr in projects
@@ -308,18 +316,30 @@ async def fetch_all(only_keyword: str = '') -> list[dict]:
 
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         results = []
-        for pr in targets:
+        for index, pr in enumerate(targets):
             print(f"抓取 {pr['projectId']} {pr['projectName']} …")
-            await select_project(frame, pr['projectId'])
-            await open_budget_table(frame, pr['projectId'])
+            await measured('select', lambda: select_project(frame, pr['projectId']))
+            await measured('table', lambda: open_budget_table(frame, pr['projectId']))
             raw = await scrape_budget_table(frame)
+            if not raw.get('title', '').startswith(f"{pr['projectId']}-"):
+                raise RuntimeError('预算表所属项目与所选项目不一致')
             budget = normalize_budget(raw, pr['projectId'], pr.get('fields', {}))
-            out = OUTPUT_DIR / f"{pr['projectId']}.json"
-            out.write_text(json.dumps(budget, ensure_ascii=False, indent=2) + '\n')
-            print(f"  -> {out} ({len(budget['rows'])} 个预算项)")
             results.append(budget)
-            if len(targets) > 1:
-                await back_to_list(frame)
+            if index + 1 < len(targets):
+                await measured('return', lambda: back_to_list(frame))
+        # 所有项目查询成功后才写入，避免第二个项目出错时留下半次刷新。
+        for budget in results:
+            out = OUTPUT_DIR / budget_filename(budget['projectId'])
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=OUTPUT_DIR, prefix='.budget-', delete=False) as output:
+                    temporary = output.name
+                    output.write(json.dumps(budget, ensure_ascii=False, indent=2) + '\n')
+                os.replace(temporary, out)
+            finally:
+                if temporary and os.path.exists(temporary):
+                    os.unlink(temporary)
+            print(f"  -> {out} ({len(budget['rows'])} 个预算项)")
         await browser.close()
         return results
 

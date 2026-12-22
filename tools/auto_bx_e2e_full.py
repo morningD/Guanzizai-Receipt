@@ -17,7 +17,7 @@ from playwright.async_api import async_playwright
 
 from receipt_runtime import DATA_ROOT, launch_chromium, school_session
 from travel_submission_counts import exact_count, invoice_recognition_ready, wait_for_invoice_rows
-from finance_submission import prepare_verified_draft as prepare_common_draft, click_submit_once
+from finance_submission import prepare_verified_draft as prepare_common_draft, click_submit_once, wait_travel_submit_completion
 from travel_navigation import choose_recovery_draft, flight_number_from_text, install_native_dialog_handler, open_draft_editor, open_draft_list, wait_reimbursement_outcome
 from submission_performance import SubmissionPerformance
 
@@ -404,15 +404,16 @@ async def dump_page_state(ybx, dump_dir):
     return dump_dir
 
 
-async def abort_exit(ybx, no, name, reason):
+async def abort_exit(ybx, no, name, reason, *, preserve_page=False, bill=None):
     """统一失败出口：FAIL 日志 + 失败瞬间截图 + 全帧 DOM dump，供事后离线诊断（Agent 看 dump 文件分析）。"""
     log(no, name, result=f'FAIL {reason}', abort=True)
     await shot(ybx, no, f'{name[:10]}-fail')
-    try:
-        await snapshot_state(ybx, f'{no:02d}-abort')
-    except Exception:
-        pass
-    finish_evidence(MODE, f'FAIL #{no} {name}: {reason}')
+    if not preserve_page:
+        try:
+            await snapshot_state(ybx, f'{no:02d}-abort')
+        except Exception:
+            pass
+    finish_evidence(MODE, f'FAIL #{no} {name}: {reason}', bill=bill)
     dump_dir = LOG_DIR / 'dumps' / f"{time.strftime('%Y%m%d_%H%M%S')}_{no:02d}_{name[:12]}"
     try:
         await dump_page_state(ybx, dump_dir)
@@ -445,6 +446,14 @@ async def prepare_verified_draft(ybx, bill_no, summary, amount, project):
 
 async def main():
     global shot_dir, MODE, EVIDENCE_DIR
+    submit_dialog_guard = {'active': False, 'blocked': False}
+    def allow_native_dialog(kind, message):
+        if not submit_dialog_guard['active']:
+            return True
+        known = bool(re.search(r'确认所上传资料的真实性|确认提交申请|确定(?:要|将)?提交|是否(?:要)?提交', message))
+        if not known:
+            submit_dialog_guard['blocked'] = True
+        return known
     stamp = time.strftime('%Y%m%d_%H%M%S')
     MODE = 'submitOnly' if CFG.get('submitOnly') else 'listDrafts' if CFG.get('listDrafts') else 'cleanupOnly' if CFG.get('cleanupOnly') else 'full'
     shot_dir = LOG_DIR / 'shots' / f'e2e_{stamp}'
@@ -482,7 +491,7 @@ async def main():
                 await asyncio.wait_for(page.evaluate("""() => { const a = Array.from(document.querySelectorAll('a'))
                     .find(a => a.textContent.trim() === '智能报销' && (a.href || '').includes('navToPrj')); if (!a) throw new Error('智能报销入口未找到'); a.click(); }"""), timeout=15)
             ybx = await pi.value
-            install_native_dialog_handler(ybx, lambda kind, message: log(16, '财务原生弹窗', type=kind, message=message))
+            install_native_dialog_handler(ybx, lambda kind, message: log(16, '财务原生弹窗', type=kind, message=message), allow_native_dialog)
         except Exception as error:
             log(1, '打开智能报销', result='FAIL', error=str(error)[:180])
             if CFG.get('listDrafts'):
@@ -745,6 +754,21 @@ async def main():
                 return
             log(0, '提交前只读验证', result='READY', bill=bill)
             try:
+                submit_flags = await ybx.evaluate(r"""() => {
+                    const read = key => { try { return String($.UC.bindData(key) || ''); } catch { return ''; } };
+                    const sign = read('#0-LC_SIGNTYPE#');
+                    return {
+                      signMode: sign === 'force' ? 'force' : sign === 'onlyfirst' ? 'onlyfirst' : sign ? 'other' : 'empty',
+                      pdfPreGenerate: read('#0-Lc_IsPrepdf#') === 'Y',
+                      signCertificate: read('#61-Lc_IsSignCa#') === 'T',
+                      submitButtonVisible: [...document.querySelectorAll('button[btnname=\"提交申请\"]')].some(button => button.offsetParent !== null)
+                    };
+                }""")
+                log(0, '提交机制只读检查', **submit_flags)
+                (EVIDENCE_DIR / 'submit-ready-flags.json').write_text(json.dumps(submit_flags, ensure_ascii=False, indent=2), encoding='utf-8')
+            except Exception as error:
+                log(0, '提交机制只读检查', result='UNAVAILABLE', error=str(error)[:120])
+            try:
                 await dump_page_state(ybx, EVIDENCE_DIR / 'submit-ready')
             except Exception:
                 pass
@@ -781,97 +805,37 @@ async def main():
             print('== 草稿清单抓取完成 ==')
             return
 
-        # ===== A0. 仅提交模式：按单号进草稿箱提交申请（「确认递交」动作）=====
-        # 与 N 段同款：进草稿箱带锚点验证 + 行级三断言（单号+金额+摘要同行才选中）
+        # ===== A0. 仅提交现有草稿：共用单次点击与完成锚点，不重建单据或清理票池 =====
         if CFG.get('submitOnly'):
-            SUBMIT_BILL = str(CFG.get('submitBillNo', ''))
-            SUB_ROW_AMT = str(AMOUNT or CFG.get('expensesTotal') or '').replace(',', '')
-            SUB_ROW_SUM = (SUMMARY or '')[:12].replace(' ', '')
-            sel = 'nf'
-            for a0_attempt in range(3):
-                if '草稿' not in (await ybx.evaluate('() => document.body.innerText')):
-                    await wait_anchor(ybx, ['草稿'], timeout=30)
-                # 入口点击轮询重试（同 A 段教训：慢渲染时单次 click 会假 nf）
-                clk0 = 'nf'
-                for _ in range(8):
-                    clk0 = await ybx.evaluate(CLICK_TEXT_JS, '草稿')
-                    if clk0 != 'nf':
-                        break
-                    await measured_delay(ybx, 3000)
-                if clk0 == 'nf':
-                    await abort_exit(ybx, 0, '确认递交', '页面无「草稿」入口（渲染失败）')
-                    return
-                await measured_delay(ybx, 5000)
-                await ybx.evaluate(CLOSE_JS)
-                sel = await ybx.evaluate("""(args) => {
-                    const amt = String(args[1]);
-                    const sum = String(args[2]);
-                    for (const tr of document.querySelectorAll('tr[id]')) {
-                        const t = (tr.textContent || '').replace(/\\s+/g, '');
-                        if (!t.includes(args[0])) continue;
-                        const norm = t.replace(/,/g, '');
-                        const amtOk = !amt || norm.includes(amt);
-                        const sumOk = !sum || norm.includes(sum);
-                        if (!amtOk || !sumOk) return 'row-mismatch:amt=[' + amt + ']sum=[' + sum + ']amtOk=' + amtOk + ' sumOk=' + sumOk + ' bill=[' + args[0] + ']';
-                        const grid = tr.closest('table[id]');
-                        jQuery('#' + grid.id).jqGrid('resetSelection');
-                        jQuery('#' + grid.id).setSelection(tr.id, true);
-                        return 'selected';
-                    }
-                    return 'no-row';
-                }""", [SUBMIT_BILL, SUB_ROW_AMT, SUB_ROW_SUM])
-                if sel == 'selected':
-                    break
-                log(0, '草稿箱选行未中，重试', attempt=a0_attempt + 1, sel=sel)
-                await ybx.reload(wait_until='domcontentloaded')
-                await measured_delay(ybx, 6000)
-            await measured_delay(ybx, 1500)
-            sv = 'nf'
-            if sel == 'selected':
-                # 草稿箱无提交按钮：点「修改」进单据编辑页，再点主 frame 的 btnname=提交申请（winBtn）
-                mod = await ybx.evaluate("""() => { const b = Array.from(document.querySelectorAll('button')).find(e => e.offsetParent !== null && e.getAttribute('btnname') === '修改'); if (b) { b.click(); return 'clicked'; } return 'nf'; }""")
-                log(9, '进单据修改', mod=mod)
-                ff = await wait_form_frame(ybx, 25)
-                if not ff:
-                    await abort_exit(ybx, 9, '确认递交', '修改后表单 iframe 未出现')
-                    return
-                await measured_delay(ybx, 3000)
-                sv = await ybx.evaluate("""() => {
-                    const b = Array.from(document.querySelectorAll('button')).find(e => e.offsetParent !== null && e.getAttribute('btnname') === '提交申请');
-                    if (!b) return 'no-btn';
-                    const o = { bubbles: true, cancelable: true, view: window };
-                    b.dispatchEvent(new MouseEvent('mousedown', o));
-                    b.dispatchEvent(new MouseEvent('mouseup', o));
-                    b.dispatchEvent(new MouseEvent('click', o));
-                    b.click();
-                    return 'dispatched';
-                }""")
-                # 提交可能触发多级弹窗（确认/提交辅助信息），逐个消化
-                for _ in range(8):
-                    await measured_delay(ybx, 2500)
-                    c = await ybx.evaluate(CONFIRM_LOOSE_JS, ['确 定', '确定', '确认', '继 续', '继续'])
-                    if c == 'nf':
-                        break
-            # 提交成功判定：全部报销单里该单号行状态已非「草稿」（实证：变为「协同人」+流程实例号）
-            done = False
-            st = '?'
-            for _ in range(3):
-                await ybx.reload(wait_until='domcontentloaded')
-                await measured_delay(ybx, 6000)
-                await ybx.evaluate(CLOSE_JS)
-                await ybx.evaluate("() => { const els = Array.from(document.querySelectorAll('span, a, div')).filter(e => e.offsetParent !== null && (e.textContent || '').trim() === '全部报销单'); if (!els.length) return 'nf'; els[0].click(); return 'ok'; }")
-                await measured_delay(ybx, 6000)
-                st = await ybx.evaluate(f"""(bill) => {{ for (const tr of document.querySelectorAll('tr[id]')) {{ const t = (tr.textContent || ''); if (t.includes(bill)) return /草稿/.test(t) ? 'still-draft' : 'state-changed'; }} return 'no-row'; }}""", SUBMIT_BILL)
-                if st == 'state-changed':
-                    done = True
-                    break
-                await measured_delay(ybx, 4000)
-            log(9, '提交草稿', select=sel, submit=sv, done=done, state=st)
-
-            if sel != 'selected' or sv != 'dispatched' or not done:
-                await abort_exit(ybx, 9, '提交草稿', f'sel={sel} submit={sv} done={done}')
-                return
-            await shot(ybx, 9, 'submitted')
+            bill = str(CFG.get('submitBillNo') or '')
+            try:
+                await prepare_verified_draft(ybx, bill, SUMMARY, AMOUNT or str(CFG.get('expensesTotal') or ''), str(CFG.get('projectId') or ''))
+                log(9, '重新打开并核对草稿', result='READY', bill=bill)
+            except Exception as error:
+                await abort_exit(ybx, 9, '重新打开草稿', str(error)[:200], preserve_page=True, bill=bill)
+            try:
+                submit_dialog_guard['active'] = True
+                await click_submit_once(ybx)
+            except Exception as error:
+                await abort_exit(ybx, 9, '提交申请', f'提交按钮点击失败：{str(error)[:160]}', preserve_page=True, bill=bill)
+            try:
+                await dump_page_state(ybx, EVIDENCE_DIR / 'submit-after-click')
+            except Exception:
+                pass
+            async def on_existing_submit_dialog(dialog):
+                log(9, '提交弹窗', state=dialog.get('state'), text=dialog.get('text'), button=dialog.get('button'))
+                try:
+                    with (EVIDENCE_DIR / 'submit-dialogs.jsonl').open('a', encoding='utf-8') as output:
+                        output.write(json.dumps(dialog, ensure_ascii=False) + '\n')
+                except OSError:
+                    pass
+            state = await wait_travel_submit_completion(ybx, bill, on_existing_submit_dialog, should_abort=lambda: submit_dialog_guard['blocked'])
+            log(9, '提交草稿', bill=bill, submit='dispatched', state=state)
+            if state != 'completed':
+                await abort_exit(ybx, 9, '提交草稿', f'提交结果未确认 state={state}，请核对原单状态', preserve_page=True, bill=bill)
+            finish_evidence(MODE, 'SUBMITTED', bill=bill)
+            print(f'##BILL##{bill}', flush=True)
+            print('##SUBMITTED##1', flush=True)
             await browser.close()
             print('\n== 草稿已提交申请 ==')
             return
@@ -1976,6 +1940,7 @@ async def main():
             ybx.on('requestfailed', on_request_failed)
             try:
                 # Playwright 发出一次完整鼠标事件序列；不再重复触发 click。
+                submit_dialog_guard['active'] = True
                 await click_submit_once(ybx)
                 sv = 'dispatched'
             except Exception as error:
@@ -1987,36 +1952,25 @@ async def main():
                 await ybx.screenshot(path=str(EVIDENCE_DIR / 'submit-after-click.png'))
             except Exception:
                 pass
-            # 提交可能触发多级弹窗（确认/提交辅助信息），逐个消化
-            for _ in range(10):
-                await measured_delay(ybx, 2500)
-                c = await ybx.evaluate(CONFIRM_LOOSE_JS, ['确 定', '确定', '确认', '继 续', '继续'])
-                log(16, '提交后确认控件', result=c)
-                if c == 'nf':
-                    break
+            # 只处理已知提交确认，先保存弹窗内容；未知提示保留给用户核对。
+            async def on_submit_dialog(dialog):
+                log(16, '提交弹窗', state=dialog.get('state'), text=dialog.get('text'), button=dialog.get('button'))
+                try:
+                    with (EVIDENCE_DIR / 'submit-dialogs.jsonl').open('a', encoding='utf-8') as output:
+                        output.write(json.dumps(dialog, ensure_ascii=False) + '\n')
+                except OSError:
+                    pass
+            st = await wait_travel_submit_completion(ybx, bill_no, on_submit_dialog, should_abort=lambda: submit_dialog_guard['blocked'])
+            done = st == 'completed'
             try:
                 await dump_page_state(ybx, EVIDENCE_DIR / 'submit-before-refresh')
             except Exception:
                 pass
-            # 提交成功判定：全部报销单里该单号行状态已非「草稿」（实证：变为「协同人」+流程实例号）
-            done = False
-            st = '?'
-            for _ in range(3):
-                await ybx.reload(wait_until='domcontentloaded')
-                await measured_delay(ybx, 6000)
-                await ybx.evaluate(CLOSE_JS)
-                await ybx.evaluate("() => { const els = Array.from(document.querySelectorAll('span, a, div')).filter(e => e.offsetParent !== null && (e.textContent || '').trim() === '全部报销单'); if (!els.length) return 'nf'; els[0].click(); return 'ok'; }")
-                await measured_delay(ybx, 6000)
-                st = await ybx.evaluate(f"""(bill) => {{ for (const tr of document.querySelectorAll('tr[id]')) {{ const t = (tr.textContent || ''); if (t.includes(bill)) return /草稿/.test(t) ? 'still-draft' : 'state-changed'; }} return 'no-row'; }}""", bill_no)
-                if st == 'state-changed':
-                    done = True
-                    break
-                await measured_delay(ybx, 4000)
             log(16, '提交申请', bill=bill_no, submit=sv, done=done, state=st)
 
             await shot(ybx, 16, 'auto-submitted')
             if sv != 'dispatched' or not done:
-                await abort_exit(ybx, 16, '提交申请', f'submit={sv} done={done}')
+                await abort_exit(ybx, 16, '提交申请', f'submit={sv} done={done} state={st}，请核对原单状态', preserve_page=True, bill=bill_no)
                 return
             finish_evidence(MODE, 'SUBMITTED', bill=bill_no)
             print('##SUBMITTED##1')

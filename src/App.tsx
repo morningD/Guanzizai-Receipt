@@ -1,3 +1,4 @@
+import { newLineTitleTemplates } from "./new-line-title";
 import { csfReportFor, csfResearchNoteFor } from "./csf-material-pair";
 import { groupLinkedMaterials } from "./material-groups";
 import { unclassifiedMaterialPaths } from "./unclassified-materials";
@@ -85,14 +86,12 @@ const RuleLibraryDialog = lazy(async () => ({ default: (await import("./RuleLibr
 const ACCEPTED_FILES = ".pdf,.ofd,.jpg,.jpeg,.png,.doc,.docx,.xlsx,.pptx,.txt";
 const AI_SETTINGS_KEY = workspaceStorageKey("guanzizai-receipt-ai-settings:v1");
 const AI_SETTINGS_NOTIFY_KEY = "guanzizai-receipt-ai-settings-changed:v1";
-const AI_BACKEND_TEST_KEY = workspaceStorageKey("guanzizai-receipt-ai-backend-test:v1");
 const TRAFFIC_NOTE_JOBS_KEY = workspaceStorageKey("guanzizai-receipt-traffic-note-jobs:v1");
 const CLASSIFICATION_JOBS_KEY = workspaceStorageKey("guanzizai-receipt-classification-jobs:v1");
 /** CUPS 可直接打印的格式；docx/ofd 需先导出 PDF 再打印。 */
 const PRINTABLE_EXTS = new Set(["pdf", "jpg", "jpeg", "png"]);
 type AiBackend = "off" | "api" | "codex" | "opencode";
 type AiSettings = { backend: AiBackend; model: string; apiBaseUrl: string };
-type AiBackendTest = { backend: AiBackend; model: string };
 type PrinterEntry = {
   name: string;
   deviceUri: string;
@@ -182,6 +181,8 @@ interface OnlineJobState {
   group?: string;
   /** 已完成「递交成功 → 拆分进已递交」的收尾（防重复触发）。 */
   finalized?: boolean;
+  finalizedLineId?: string;
+  finalizeFailed?: boolean;
 }
 
 /** 线上递交任务本地持久化：页面刷新（dev 重启/HMR/切标签）后恢复悬浮层与轮询——后端任务仍在跑，状态从 status API 续上。 */
@@ -262,18 +263,27 @@ function BudgetPanelDialog({ onClose }: { onClose: () => void }) {
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
     if (!refreshJobId) return;
-    const timer = window.setInterval(() => void (async () => {
+    let polling = false;
+    let disposed = false;
+    const poll = async () => {
+      if (polling) return;
+      polling = true;
       try {
         const response = await fetch(`/api/budgets-refresh-status?jobId=${encodeURIComponent(refreshJobId)}`);
         const status = await response.json() as { state?: string; error?: string };
+        if (disposed) return;
         if (status.state === "running") return;
+        if (!response.ok) throw new Error(status.error || "无法读取预算任务状态");
         window.clearInterval(timer);
         setRefreshJobId("");
         if (status.state === "failed") setError(status.error || "预算拉取失败");
         await load();
       } catch { /* 下一轮重试 */ }
-    })(), 3_000);
-    return () => window.clearInterval(timer);
+      finally { polling = false; }
+    };
+    const timer = window.setInterval(() => void poll(), 1_000);
+    void poll();
+    return () => { disposed = true; window.clearInterval(timer); };
   }, [refreshJobId, load]);
   const startRefresh = async () => {
     setError("");
@@ -824,13 +834,16 @@ function LaborDialog({ onClose, showNotice }: { onClose: () => void; showNotice:
   </div>;
 }
 
-function AiSettingsDialog({ settings, onClose, onSave, onTestSuccess }: { settings: AiSettings; onClose: () => void; onSave: (settings: AiSettings, apiKey: string, share: boolean, wasShared: boolean) => Promise<void>; onTestSuccess: (test: AiBackendTest) => void }) {
+function AiSettingsDialog({ settings, onClose, onSave, onTestFinished }: { settings: AiSettings; onClose: () => void; onSave: (settings: AiSettings, apiKey: string, share: boolean, wasShared: boolean) => Promise<void>; onTestFinished: () => void }) {
   const [backend, setBackend] = useState<AiBackend>(settings.backend);
   const [model, setModel] = useState(settings.model);
+  const draftModels = useRef<Partial<Record<AiBackend, string>>>({ [settings.backend]: settings.model });
+  const switchBackend = (next: AiBackend) => { draftModels.current[backend] = model; setBackend(next); setModel(draftModels.current[next] ?? ""); setError(""); setTestResult(""); setTestProgress({ stages: [], cases: [] }); };
   const [baseUrl, setBaseUrl] = useState(settings.apiBaseUrl);
   const [apiKey, setApiKey] = useState("");
   const [cliVersion, setCliVersion] = useState("");
   const [opencodeVersion, setOpencodeVersion] = useState("");
+  const [opencodeConfigured, setOpencodeConfigured] = useState<boolean | null>(null);
   const [shareAi, setShareAi] = useState(false);
   const [wasShared, setWasShared] = useState(false);
   const [sharingLoaded, setSharingLoaded] = useState(false);
@@ -854,9 +867,10 @@ function AiSettingsDialog({ settings, onClose, onSave, onTestSuccess }: { settin
     }).catch(() => setError("无法读取 AI 共享设置，请稍后重试"));
     fetch("/api/ai-backend-status").then(async (response) => {
       if (!response.ok) return;
-      const status = (await response.json()) as { cliVersion?: string; opencodeVersion?: string; apiKeyConfigured?: boolean; codexHome?: string; codexConfigured?: boolean; platform?: string; opencodePaths?: { config: string; data: string; state: string; cache: string; work: string } };
+      const status = (await response.json()) as { cliVersion?: string; opencodeVersion?: string; opencodeConfigured?: boolean | null; apiKeyConfigured?: boolean; codexHome?: string; codexConfigured?: boolean; platform?: string; opencodePaths?: { config: string; data: string; state: string; cache: string; work: string } };
       setCliVersion(status.cliVersion ?? "");
       setOpencodeVersion(status.opencodeVersion ?? "");
+      setOpencodeConfigured(status.opencodeConfigured ?? null);
       if (status.opencodePaths) setOpencodePaths({ ...status.opencodePaths, platform: status.platform ?? "" });
       setApiKeyConfigured(Boolean(status.apiKeyConfigured));
       if (status.codexHome) setCodexAccount({ codexHome: status.codexHome, codexConfigured: Boolean(status.codexConfigured), platform: status.platform ?? "" });
@@ -939,20 +953,20 @@ function AiSettingsDialog({ settings, onClose, onSave, onTestSuccess }: { settin
       // 汇总 message
       const businessStage = stages.find((item) => item.key === "business");
       const visionStage = stages.find((item) => item.key === "vision");
-      finalMessage = ["连通 ✓", visionStage?.pass ? "视觉 ✓" : `视觉 ✗（${visionStage?.detail ?? ""}）`, businessStage ? `业务 ${businessStage.detail}` : ""].filter(Boolean).join(" · ");
+      const connectivityStage = stages.find((item) => item.key === "connectivity");
+      finalMessage = [connectivityStage?.pass ? "连通 ✓" : "连通 ✗", visionStage?.pass ? "视觉 ✓" : `视觉 ✗（${visionStage?.detail ?? ""}）`, businessStage ? `业务 ${businessStage.detail}` : ""].filter(Boolean).join(" · ");
       setTestResult(finalMessage);
-      onTestSuccess({ backend, model: model.trim() });
-    } catch (testError) { setError(testError instanceof Error ? testError.message : "后端测试失败"); } finally { setTesting(false); }
+    } catch (testError) { setError(testError instanceof Error ? testError.message : "后端测试失败"); } finally { setTesting(false); onTestFinished(); }
   };
 
   return <div className="dialog-backdrop ai-settings-backdrop" role="presentation" onMouseDown={onClose}>
-    <section className="ai-settings-dialog" role="dialog" aria-modal="true" aria-labelledby="ai-settings-title" onMouseDown={(event) => event.stopPropagation()}>
+    <section className="ai-settings-dialog ai-backend-dialog" role="dialog" aria-modal="true" aria-labelledby="ai-settings-title" onMouseDown={(event) => event.stopPropagation()}>
       <header><div><span>AI BACKEND</span><h2 id="ai-settings-title">识别后端</h2></div><button type="button" className="icon-button" title="关闭" onClick={onClose}><X size={19} /></button></header>
       <div className="backend-switch" role="group" aria-label="识别后端选择">
-        <button type="button" className={backend === "off" ? "selected" : ""} onClick={() => setBackend("off")}>关闭</button>
-        <button type="button" className={backend === "api" ? "selected" : ""} onClick={() => setBackend("api")}>API 直连</button>
-        <button type="button" className={backend === "codex" ? "selected" : ""} onClick={() => setBackend("codex")}>Codex CLI</button>
-        <button type="button" className={backend === "opencode" ? "selected" : ""} onClick={() => setBackend("opencode")}>OpenCode CLI</button>
+        <button type="button" className={backend === "off" ? "selected" : ""} onClick={() => switchBackend("off")}>关闭</button>
+        <button type="button" className={backend === "api" ? "selected" : ""} onClick={() => switchBackend("api")}>API 直连</button>
+        <button type="button" className={backend === "codex" ? "selected" : ""} onClick={() => switchBackend("codex")}>Codex CLI</button>
+        <button type="button" className={backend === "opencode" ? "selected" : ""} onClick={() => switchBackend("opencode")}>OpenCode CLI</button>
       </div>
       {backend === "api" && <label>API Key（服务商任意）<input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={apiKeyConfigured ? "已保存；留空则不改动" : "粘贴 API Key"} autoComplete="off" /></label>}
       {backend === "api" && <label>API 端点（OpenAI 兼容）<input type="url" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="留空按 Key 前缀自动识别（OpenAI / 智谱）" list="api-base-url-presets" autoComplete="off" /><datalist id="api-base-url-presets">{API_BASE_URL_PRESETS.map((preset) => <option key={preset} value={preset} />)}</datalist></label>}
@@ -960,7 +974,8 @@ function AiSettingsDialog({ settings, onClose, onSave, onTestSuccess }: { settin
       {backend === "codex" && <p className="backend-status">{cliVersion ? `已检测到 ${cliVersion}；点击“获取列表”将读取 Codex 当前模型目录，失败时保留上次缓存。` : "未检测到可用的 Codex CLI"}</p>}
       {backend === "codex" && codexAccount && <p className="backend-status">{codexAccount.codexConfigured ? (shareAi ? "共享 AI 已配置 Codex 登录。" : "当前用户已配置独立的 Codex 登录。") : <>请在终端运行以下命令，为当前用户登录：<br /><code>{codexAccount.platform === "win32" ? `$env:CODEX_HOME = '${codexAccount.codexHome.replace(/'/g, "''")}'; codex login` : `CODEX_HOME='${codexAccount.codexHome.replace(/'/g, "'\\''")}' codex login`}</code></>}</p>}
       {backend === "opencode" && <p className="backend-status">{currentWorkspaceId ? (opencodeVersion ? `已检测到 ${opencodeVersion}；多用户模式需要 OpenCode 2.x，模型和登录信息按当前共享设置保存。` : "未检测到可用的 OpenCode CLI。") : opencodeVersion ? `已检测到 opencode ${opencodeVersion}；复用 ~/.config/opencode 的模型与凭证，点击“获取列表”读取已配置 provider 的模型。票据图片识别请选择带视觉能力的模型（如 zhipuai-coding-plan/glm-4.6v）。` : "未检测到可用的 opencode CLI"}</p>}
-      {backend === "opencode" && opencodePaths && <p className="backend-status">请在终端运行以下命令，为当前用户登录：<br /><code>{opencodePaths.platform === "win32" ? `${Object.entries({ XDG_CONFIG_HOME: opencodePaths.config, XDG_DATA_HOME: opencodePaths.data, XDG_STATE_HOME: opencodePaths.state, XDG_CACHE_HOME: opencodePaths.cache }).map(([key, value]) => `$env:${key} = '${value.replace(/'/g, "''")}'`).join("; ")}; $env:OPENCODE_DISABLE_PROJECT_CONFIG = '1'; opencode auth login --standalone` : `env ${Object.entries({ XDG_CONFIG_HOME: opencodePaths.config, XDG_DATA_HOME: opencodePaths.data, XDG_STATE_HOME: opencodePaths.state, XDG_CACHE_HOME: opencodePaths.cache }).map(([key, value]) => `${key}='${value.replace(/'/g, "'\\''")}'`).join(" ")} OPENCODE_DISABLE_PROJECT_CONFIG=1 opencode auth login --standalone`}</code></p>}
+      {backend === "opencode" && opencodePaths && opencodeConfigured === true && <p className="backend-status">已检测到当前配置的 OpenCode 登录信息。</p>}
+      {backend === "opencode" && opencodePaths && opencodeConfigured !== true && <p className="backend-status">{opencodeConfigured === false ? "尚未检测到登录信息，请在终端运行以下命令登录：" : "未能确定登录状态；如需登录，请在终端运行以下命令："}<br /><code>{opencodePaths.platform === "win32" ? `${Object.entries({ XDG_CONFIG_HOME: opencodePaths.config, XDG_DATA_HOME: opencodePaths.data, XDG_STATE_HOME: opencodePaths.state, XDG_CACHE_HOME: opencodePaths.cache }).map(([key, value]) => `$env:${key} = '${value.replace(/'/g, "''")}'`).join("; ")}; $env:OPENCODE_DISABLE_PROJECT_CONFIG = '1'; opencode auth login --standalone` : `env ${Object.entries({ XDG_CONFIG_HOME: opencodePaths.config, XDG_DATA_HOME: opencodePaths.data, XDG_STATE_HOME: opencodePaths.state, XDG_CACHE_HOME: opencodePaths.cache }).map(([key, value]) => `${key}='${value.replace(/'/g, "'\\''")}'`).join(" ")} OPENCODE_DISABLE_PROJECT_CONFIG=1 opencode auth login --standalone`}</code></p>}
       {backend === "api" && <p className="backend-status">密钥保存在本机的系统加密存储；可接入 OpenAI 兼容服务商（OpenAI、智谱、DeepSeek、Moonshot、本地 Ollama 等）。</p>}
       <div className="backend-actions">
         {backend !== "off" && <button type="button" className="quiet-button backend-test" disabled={testing} onClick={() => void testBackend()}>{testing ? "测试中…" : "测试当前配置"}</button>}
@@ -1804,6 +1819,9 @@ function LineCard({
   onAiWrite,
   onOpenEvidenceSearch,
   onChangeKind,
+  onRename,
+  newlyAdded,
+  onDelete,
   onSaveElabBills,
   onSaveProject,
   budgets,
@@ -1836,6 +1854,9 @@ function LineCard({
   onAiWrite: (line: ExpenseLine, requirement: Requirement) => void;
   onOpenEvidenceSearch: (line: ExpenseLine, requirement: Requirement) => void;
   onChangeKind: (line: ExpenseLine, kind: ExpenseLine["kind"]) => void;
+  onRename: (line: ExpenseLine, title: string) => void;
+  newlyAdded: boolean;
+  onDelete: (line: ExpenseLine) => void;
   onSaveElabBills: (lineId: string, bills: ElabBillRecord[]) => void;
   onSaveProject: (lineId: string, projectId: string) => void;
   budgets: Array<{ projectId: string; projectName: string }>;
@@ -1875,6 +1896,9 @@ function LineCard({
   const [submittedExpanded, setSubmittedExpanded] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(line.title);
+  const saveTitle = () => { const next = titleDraft.trim(); if (next && next !== line.title) onRename(line, next); else setTitleDraft(line.title); setEditingTitle(false); };
   const titleEnd = line.title.match(/\S\s*$/u)?.[0] ?? "";
   const [kindMenuOpen, setKindMenuOpen] = useState(false);
   const lineRecords = records.filter((record) => record.path.startsWith(`${line.folder}/`));
@@ -2181,7 +2205,8 @@ function LineCard({
 
   return <>
     <article
-      className={`line-card line-card--${line.status} ${isDropTarget ? "is-drop-target" : ""} ${treasuryPulsing ? "is-treasury-pulse" : ""}`}
+      className={`line-card line-card--${line.status} ${isDropTarget ? "is-drop-target" : ""} ${treasuryPulsing ? "is-treasury-pulse" : ""} ${newlyAdded ? "is-newly-added" : ""}`}
+      data-line-id={line.id}
       onDragOver={(event) => {
         if (line.status !== "active") return;
         event.preventDefault();
@@ -2198,6 +2223,7 @@ function LineCard({
         onUpload(event.dataTransfer.files);
       }}
     >
+      {line.status === "active" && <button type="button" className="line-delete" aria-label={`删除票据集 ${line.title}`} title="删除票据集" onClick={() => onDelete(line)}><X size={10} /></button>}
       {ringTip && <i className="ring-amount" style={{ left: ringTip.x, top: ringTip.y }} role="presentation">{ringTip.text}</i>}
       {onlineJob && onlineJob.state !== "submitted" && <OnlineJobOverlay job={onlineJob} onDecide={onOnlineDecide} onDismiss={() => onDismissOnlineJob(line.id)} onStop={onStopOnlineJob} />}
       <header className="line-header">
@@ -2215,15 +2241,12 @@ function LineCard({
             : <span>{line.kind}</span>}
           {line.status !== "archived" && lineTotalCny > 0 && <><i /><span className="line-total" title="票据集中已识别金额的 CNY 合计（含汇率折算）">合计 CNY {lineTotalCny.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span></>}</div>
           <div className="line-title-row">
-            <h2 aria-label={line.title}>
-              {line.title.slice(0, line.title.length - titleEnd.length)}
-              <span className="line-title-end">
-                {titleEnd}
-                {line.status === "active"
-                  ? <button type="button" className="guide-button" onClick={() => setGuideOpen(true)}><BookOpen size={13} /> 流程关系</button>
-                  : <button type="button" className="guide-button" title="报销详情" aria-label="报销详情" aria-haspopup="dialog" onClick={() => setDetailOpen(true)}><Clock3 size={18} aria-hidden="true" /></button>}
-              </span>
-            </h2>
+            {editingTitle ? <input className="line-title-input" value={titleDraft} autoFocus aria-label="票据集名称" onChange={(event) => setTitleDraft(event.target.value)} onBlur={saveTitle} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); if (event.key === "Escape") { setTitleDraft(line.title); setEditingTitle(false); } }} /> : <h2 aria-label={line.title}>
+              <button type="button" className="line-title-edit" title="修改票据集名称" onClick={() => { setTitleDraft(line.title); setEditingTitle(true); }}>
+                {line.title.slice(0, line.title.length - titleEnd.length)}<span className="line-title-end">{titleEnd}</span>
+              </button>
+              {line.status === "active" ? <button type="button" className="guide-button" onClick={() => setGuideOpen(true)}><BookOpen size={13} /> 流程关系</button> : <button type="button" className="guide-button" title="报销详情" aria-label="报销详情" aria-haspopup="dialog" onClick={() => setDetailOpen(true)}><Clock3 size={18} aria-hidden="true" /></button>}
+            </h2>}
           </div>
         </div>
         <div className="line-header-actions">
@@ -2304,37 +2327,29 @@ function LineCard({
 }
 
 function NewLineDialog({ onClose, onCreate }: { onClose: () => void; onCreate: (title: string, kind: ExpenseLine["kind"]) => void }) {
-  const now = new Date();
-  // 预填参考历史标题惯例：会议以名称开头，差旅带月份与地点，日常按月份命名
-  const templates: Record<ExpenseLine["kind"], string> = {
-    "国际会议": `${now.getFullYear()} 国际会议`,
-    "国内会议": `${now.getFullYear()} 学术会议`,
-    "国内差旅": `${now.getFullYear()} 年 ${now.getMonth() + 1} 月差旅`,
-    "日常": `${now.getFullYear()} 年 ${now.getMonth() + 1} 月日常票据`,
-  };
-  const placeholders: Record<ExpenseLine["kind"], string> = {
-    "国际会议": "可直接使用或改成：国际学术会议、会议注册",
-    "国内会议": "可直接使用或改成：国内学术会议、研讨会",
-    "国内差旅": "可改成：8月北京差旅、7月杭州住宿——补地点与事由",
-    "日常": "有主题时可改成：本季度云服务",
-  };
-  const examples: Record<ExpenseLine["kind"], string> = {
-    "国际会议": "国际学术会议",
-    "国内会议": "国内学术会议",
-    "国内差旅": "8月北京差旅",
-    "日常": "2026 年 7 月日常票据",
-  };
-  const [title, setTitle] = useState(templates["国内会议"]);
-  const [kind, setKind] = useState<ExpenseLine["kind"]>("国内会议");
+  const [templates] = useState(() => newLineTitleTemplates(new Date()));
+  const [kind, setKind] = useState<ExpenseLine["kind"]>("国内差旅");
+  const [title, setTitle] = useState(templates["国内差旅"].title);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const cursorRef = useRef<number | null>(templates["国内差旅"].cursor);
+  useLayoutEffect(() => {
+    if (cursorRef.current === null || !inputRef.current) return;
+    const cursor = cursorRef.current;
+    cursorRef.current = null;
+    inputRef.current.focus();
+    inputRef.current.setSelectionRange(cursor, cursor);
+  }, [kind, title]);
   const switchKind = (item: ExpenseLine["kind"]) => {
+    if (item === kind) return;
+    // 切换默认模板时移动光标；用户自行修改过的名称保留。
+    const useTemplate = !title.trim() || Object.values(templates).some((value) => value.title === title.trim());
+    if (useTemplate) { cursorRef.current = templates[item].cursor; setTitle(templates[item].title); }
     setKind(item);
-    // 标题为空或仍是某个类型的预填模板 → 换成新类型预填；用户已自定义 → 保留
-    setTitle((current) => (!current.trim() || Object.values(templates).some((value) => value.trim() === current.trim()) ? templates[item] : current));
   };
   return <div className="dialog-backdrop" role="presentation"><form className="new-line-dialog" onSubmit={(event) => { event.preventDefault(); if (!title.trim()) return; onCreate(title.trim(), kind); }}>
     <header><div><span>NEW SET</span><h2>新建票据集</h2></div><button type="button" className="icon-button" title="关闭" onClick={onClose}><X size={19} /></button></header>
-    <label>名称<input autoFocus value={title} onChange={(event) => setTitle(event.target.value)} placeholder={placeholders[kind]} /></label>
-    <p className="elab-form-hint">示例：{examples[kind]}——历史标题可在递交清单摘要里参考，改掉预填即可。</p>
+    <label>名称<span className={`new-line-name ${title === templates[kind].title && templates[kind].placeholder ? "has-inline-placeholder" : ""}`}><input ref={inputRef} value={title} onChange={(event) => setTitle(event.target.value)} aria-describedby="new-line-title-hint" />{title === templates[kind].title && templates[kind].placeholder && <span className="new-line-name-overlay" aria-hidden="true">{title.slice(0, templates[kind].cursor)}<span className="new-line-name-placeholder">{templates[kind].placeholder}</span>{title.slice(templates[kind].cursor)}</span>}</span></label>
+    <p id="new-line-title-hint" className="elab-form-hint">{templates[kind].hint}</p>
     <fieldset><legend>类型</legend><div className="type-switch">{(["国际会议", "国内会议", "国内差旅", "日常"] as const).map((item) => <button key={item} type="button" className={kind === item ? "selected" : ""} onClick={() => switchKind(item)}>{item}</button>)}</div></fieldset>
     <p>{kind === "国际会议" ? "将建立出访与出入境、会议注册、交通与住宿材料检查。" : kind === "国内会议" ? "将建立交通、住宿，以及按实际发生补充的注册费材料。" : kind === "国内差旅" ? "将建立交通与住宿材料检查，不包含会议注册材料。" : "将建立发票/收据与支付记录两项检查。"}</p>
     <footer><button type="button" className="quiet-button" onClick={onClose}>取消</button><button className="create-button" type="submit"><Plus size={16} /> 创建票据集</button></footer>
@@ -3143,10 +3158,16 @@ function App() {
       } catch { /* 预算列表缺失时下拉为空 */ }
     })();
   }, []);
-  const { records, state, formalModel, loading, error, refresh, pullModelState, updateMeta, toggleRequirement, reconcileLine, removeMaterial, applyClassifications, importFiles, exportBackup, addLine, updateLineKind, saveLineDelivery, saveLineProject, saveLineElabBills, moveLine, splitLine, splitSubmitLine, applyGroupSplit, updateExchangeRates, refreshExchangeRates, treasuryPulse } = useReceiptStore();
+  const { records, state, formalModel, loading, error, refresh, pullModelState, updateMeta, toggleRequirement, reconcileLine, removeMaterial, applyClassifications, importFiles, exportBackup, addLine, updateLineKind, renameLine, deleteLine, saveLineDelivery, saveLineProject, saveLineElabBills, moveLine, splitLine, splitSubmitLine, applyGroupSplit, updateExchangeRates, refreshExchangeRates, treasuryPulse } = useReceiptStore();
   const [view, setView] = useState<ViewId>("active");
+  const [submittedFocus, setSubmittedFocus] = useState("");
   const [newLineOpen, setNewLineOpen] = useState(false);
+  const [newLineId, setNewLineId] = useState("");
+  useEffect(() => { if (!newLineId) return; const timer = window.setTimeout(() => setNewLineId(""), 300); return () => window.clearTimeout(timer); }, [newLineId]);
   const [archiveTarget, setArchiveTarget] = useState<ExpenseLine | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ExpenseLine | null>(null);
+  const [deletingLine, setDeletingLine] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
   const [restoreTarget, setRestoreTarget] = useState<ExpenseLine | null>(null);
   const [splitting, setSplitting] = useState(false);
   const [pendingUploads, setPendingUploads] = useState<PendingMaterialUpload[]>([]);
@@ -3203,7 +3224,11 @@ function App() {
   useEffect(() => { void refreshBudgetStatus(); }, [refreshBudgetStatus]);
   const [ruleLibraryOpen, setRuleLibraryOpen] = useState(false);
   const [aiSettings, setAiSettings] = useState<AiSettings>(loadAiSettings);
-  const [aiBackendTest, setAiBackendTest] = useState<AiBackendTest | null>(() => { try { const saved = JSON.parse(localStorage.getItem(AI_BACKEND_TEST_KEY) ?? "null") as AiBackendTest | null; return saved?.backend && typeof saved.model === "string" ? saved : null; } catch { return null; } });
+  const [aiHealth, setAiHealth] = useState<{ status: "unconfigured" | "unknown" | "success" | "failed"; backend: AiBackend; model: string; at: number | null } | null>(null);
+  const refreshAiHealth = useCallback(async () => { try { const response = await fetch("/api/ai-health"); if (response.ok) setAiHealth(await response.json()); } catch { /* 保留上次状态 */ } }, []);
+  useEffect(() => { void refreshAiHealth(); const onFocus = () => { void refreshAiHealth(); }; window.addEventListener("focus", onFocus); return () => window.removeEventListener("focus", onFocus); }, [refreshAiHealth, aiSettings.backend, aiSettings.model, aiSettings.apiBaseUrl]);
+  const healthStatus = aiSettings.backend === "off" ? "unconfigured" : aiHealth?.backend === aiSettings.backend && aiHealth.model === aiSettings.model ? aiHealth.status : "unknown";
+  const healthLabel = healthStatus === "unconfigured" ? "AI 后端未配置" : healthStatus === "success" ? "最近一次 AI 识别或测试成功" : healthStatus === "failed" ? "最近一次 AI 识别或测试失败" : "尚无当前配置的识别结果";
   const [userProfilesOpen, setUserProfilesOpen] = useState(false);
   const [editingProfileId, setEditingProfileId] = useState("");
   const [newProfile, setNewProfile] = useState<UserProfileRecord | null>(null);
@@ -3296,7 +3321,7 @@ function App() {
   useEffect(() => {
     if (!onlineJob || onlineJob.state !== "submitted" || !onlineJob.group || onlineJob.finalized || finalizingGroup || !formalModel) return;
     const sourceLine = state.lines.find((item) => item.id === onlineJob.lineId);
-    if (!sourceLine) { setOnlineJob((cur) => (cur ? { ...cur, finalized: true } : cur)); return; }
+    if (!sourceLine) { setOnlineJob((cur) => (cur ? { ...cur, finalized: true, finalizeFailed: true } : cur)); return; }
     const collections = workflowForLine(sourceLine).collections.filter((c) => c.scope === "finance");
     const lineExpenses = formalModel.expenses.filter((expense) => expense.setId === sourceLine.id);
     const groupExpenseIds = lineExpenses
@@ -3304,7 +3329,7 @@ function App() {
       .map((expense) => expense.id);
     if (!groupExpenseIds.length || groupExpenseIds.length >= lineExpenses.length) {
       // 组费用为空（异常）或整集即该组（无需拆分）：仅清登记语义，卡片收尾
-      setOnlineJob((cur) => (cur ? { ...cur, finalized: true } : cur));
+      setOnlineJob((cur) => (cur ? { ...cur, finalized: true, finalizedLineId: groupExpenseIds.length ? sourceLine.id : undefined, finalizeFailed: !groupExpenseIds.length } : cur));
       return;
     }
     setFinalizingGroup(true);
@@ -3319,10 +3344,10 @@ function App() {
         const moveBody = await moveResponse.json() as { folder: string };
         applyGroupSplit(split.lineId, sourceLine.id, moveBody.folder, onlineJob.billNo);
         showNotice(`「${onlineJob.group}」已递交（单号 ${onlineJob.billNo}），已拆分为独立票据集进「已递交」；原集留在进行中`);
-        setOnlineJob((cur) => (cur ? { ...cur, finalized: true } : cur));
+        setOnlineJob((cur) => (cur ? { ...cur, finalized: true, finalizedLineId: split.lineId } : cur));
       } catch (finalizeError) {
         showNotice(finalizeError instanceof Error ? `拆分收尾失败：${finalizeError.message}（单据已提交成功，可稍后在已递交中手动拆分）` : "拆分收尾失败");
-        setOnlineJob((cur) => (cur ? { ...cur, finalized: true } : cur));
+        setOnlineJob((cur) => (cur ? { ...cur, finalized: true, finalizeFailed: true } : cur));
       } finally {
         setFinalizingGroup(false);
       }
@@ -3331,8 +3356,20 @@ function App() {
   // 成功后恢复普通卡片；分组递交须先完成拆分收尾，不能提前清掉任务。
   useEffect(() => {
     if (!onlineJob || onlineJob.state !== "submitted" || (onlineJob.group && !onlineJob.finalized)) return;
-    if (!onlineJob.group) showNotice(`已提交申请${onlineJob.billNo ? `，单号 ${onlineJob.billNo}` : ""}，可在已递交中跟踪进度`);
-    setOnlineJob(null);
+    let cancelled = false;
+    void (async () => {
+      const synced = await pullModelState().catch(() => false);
+      if (cancelled) return;
+      if (!synced) {
+        showNotice(`财务系统已确认提交${onlineJob.billNo ? `，单号 ${onlineJob.billNo}` : ""}；页面同步失败，请刷新页面，勿重复提交`);
+      } else if (!onlineJob.finalizeFailed) {
+        const target = onlineJob.group ? onlineJob.finalizedLineId : onlineJob.lineId;
+        if (target) { setSubmittedFocus(target); setView("submitted"); }
+        if (!onlineJob.group) showNotice(`已提交申请${onlineJob.billNo ? `，单号 ${onlineJob.billNo}` : ""}，可在已递交中跟踪进度`);
+      }
+      setOnlineJob(null);
+    })();
+    return () => { cancelled = true; };
   }, [onlineJob?.state, onlineJob?.group, onlineJob?.finalized]);  // eslint-disable-line react-hooks/exhaustive-deps
   const dismissOnlineJob = (lineId: string) => {
     if (onlineJob?.lineId === lineId) setOnlineJob(null);
@@ -3379,6 +3416,16 @@ function App() {
   }, []);
 
   const lines = useMemo(() => orderLinesForView(state.lines, view), [state.lines, view]);
+  useEffect(() => {
+    if (!submittedFocus || view !== "submitted" || !lines.some((line) => line.id === submittedFocus)) return;
+    const frame = requestAnimationFrame(() => {
+      const card = Array.from(document.querySelectorAll<HTMLElement>(".line-card[data-line-id]"))
+        .find((item) => item.dataset.lineId === submittedFocus);
+      card?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+    const timer = window.setTimeout(() => setSubmittedFocus(""), 6000);
+    return () => { cancelAnimationFrame(frame); window.clearTimeout(timer); };
+  }, [submittedFocus, view, lines]);
   const lineBoardRef = useCardMasonry(view !== "active");
   const postedArchiveLines = view === "submitted" ? lines.filter(canArchivePostedLine) : [];
   const counts = useMemo(() => ({ active: state.lines.filter((line) => line.status === "active").length, submitted: state.lines.filter((line) => line.status === "submitted").length, archived: state.lines.filter((line) => line.status === "archived").length }), [state.lines]);
@@ -3513,6 +3560,7 @@ function App() {
           }
           const status = await response.json() as { state?: string; error?: string; assignments?: ClassificationAssignment[]; failedCount?: number; skippedCount?: number };
           if (status.state === "running") continue;
+          void refreshAiHealth();
           const next = { ...classificationJobs };
           delete next[lineId];
           updateClassificationJobs(next);
@@ -3532,7 +3580,7 @@ function App() {
     void poll();
     const timer = window.setInterval(() => void poll(), 4_000);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [classificationJobs]);
+  }, [classificationJobs, refreshAiHealth]);
   const lineRequirements = (line: ExpenseLine) => workflowForLine(line).nodes
     .filter((node) => node.kind === "evidence" || node.kind === "attachment")
     .map(({ id, label, hint }) => ({ id, label, hint }));
@@ -3679,8 +3727,8 @@ function App() {
     }
     if (!wasShared && share) await updateSharing(true);
     localStorage.setItem(AI_SETTINGS_KEY, JSON.stringify(nextSettings));
-    if (aiBackendTest?.backend !== nextSettings.backend || aiBackendTest.model !== nextSettings.model) { localStorage.removeItem(AI_BACKEND_TEST_KEY); setAiBackendTest(null); }
     setAiSettings(nextSettings);
+    void refreshAiHealth();
     localStorage.setItem(AI_SETTINGS_NOTIFY_KEY, `${Date.now()}-${Math.random()}`);
     showNotice(nextSettings.backend === "off" ? "AI 识别已关闭" : "AI 后端设置已保存");
   };
@@ -3775,7 +3823,7 @@ function App() {
       <div className="masthead-actions"><button className="icon-button" title="用户信息配置" onClick={() => setUserProfilesOpen(true)}><UserCog size={18} /></button><button className="icon-button rule-library-button" title="规则库" onClick={() => setRuleLibraryOpen(true)}><ScrollText size={18} /></button><button className="icon-button" title="重新扫描材料" onClick={() => void refresh()}><RefreshCw size={18} className={loading ? "spin" : ""} /></button><button className="icon-button" title="导出本地备份" onClick={exportBackup}><Download size={18} /></button><button className="create-button" onClick={() => setNewLineOpen(true)}><Plus size={17} /> 票据集</button></div>
       <aside className="side-dock" aria-label="快捷入口">
         <button type="button" className="dock-button" title={budgetsReady === false ? "项目预算表（未拉取，点击查看如何配置）" : budgetsReady === null ? "项目预算表（检测中）" : "项目预算表"} onClick={() => setBudgetPanelOpen(true)}><Wallet size={19} />{budgetsReady !== null && <i className={`validation-dot ${budgetsReady ? "success" : "warning"}`} aria-label={budgetsReady ? "已拉取预算数据" : "尚未拉取预算数据"} />}</button>
-        <button type="button" className="dock-button" title="AI 后端设置" onClick={() => setAiSettingsOpen(true)}><Sparkles size={19} />{aiBackendTest?.backend === aiSettings.backend && aiBackendTest.model === aiSettings.model && <i className="validation-dot success" aria-label="当前模型测试通过" />}</button>
+        <button type="button" className="dock-button" aria-label="AI 后端设置" title={`AI 后端设置 · ${healthLabel}`} onClick={() => setAiSettingsOpen(true)}><Sparkles size={19} /><i className={`validation-dot ${healthStatus === "success" ? "success" : healthStatus === "failed" || healthStatus === "unconfigured" ? "failed" : ""}`} aria-label={healthLabel} /></button>
         <button type="button" className="dock-button" title="打印机设置" onClick={() => setPrintSettingsOpen(true)}><Printer size={18} /><i className={`validation-dot ${printerIndicatorTone}`} aria-label="打印机状态" /></button>
         <button type="button" className="dock-button" title="文件搜索" aria-label="文件搜索" aria-haspopup="dialog" onClick={() => setMaterialSearchOpen(true)}><Search size={18} /></button>
         <button type="button" className="dock-button dock-button--text" title={laborStatus?.enabled === false ? "学生津贴（已停用）" : laborStatus?.currentConfirmed ? "学生津贴（本月已发）" : laborStatus ? "学生津贴（本月未发）" : "学生津贴"} onClick={() => setLaborOpen(true)}><span className="dock-text">津贴</span>{laborStatus?.enabled && <i className={`validation-dot ${laborStatus.currentConfirmed ? "success" : "failed"}`} aria-label={laborStatus.currentConfirmed ? "本月已发" : "本月未发"} />}</button>
@@ -3810,9 +3858,9 @@ function App() {
       )}
     </section>}
     <section ref={lineBoardRef} className={`line-board line-board--${view}`}>
-      {loading && !lines.length ? <div className="empty-state"><LoaderCircle className="spin" /><span>正在读取本地材料</span></div> : error ? <div className="empty-state"><FileText /><span>{error}</span></div> : lines.length ? lines.map((line) => <ErrorBoundary key={line.id} label={`票据卡 ${line.title}`}><LineCard key={line.id} researchSignatureAvailable={Boolean(userProfiles.find((profile) => profile.id === activeProfileId)?.profile.signatureUpdated)} researchProfileId={(() => { const p = userProfiles.find((profile) => profile.id === activeProfileId)?.profile; return (p?.organization ?? "").includes("数据科学与工程学院") && `${p?.invoiceTitle ?? ""}${p?.organization ?? ""}`.includes("华东师范大学") ? activeProfileId : undefined; })()} line={line} records={records} overrides={state.requirementOverrides} formalModel={formalModel} onToggleRequirement={toggleRequirement} onRemoveMaterial={(filePath) => { removeMaterial(filePath); void refresh(); showNotice("已从系统移除该材料；磁盘文件保留，归档时清理"); }} onRefreshLine={(line) => void handleRefreshLine(line)} onRefreshRecords={() => void refresh()} onUpload={(files, requirement) => void handleUpload(line, files, requirement)} onOpenSubmit={(line) => void openSubmit(line)} onAskAi={setAskAiTarget} onArchive={(line) => void handleArchive(line)} onRestore={(line) => void handleRestore(line)} onOpenTemplate={(line, requirement) => void handleOpenTemplate(line, requirement)} onAiWrite={(line, requirement) => setTrafficNoteTarget({ line, requirement })} onOpenEvidenceSearch={(line, requirement) => setEvidenceSearchTarget({ line, requirement })} onChangeKind={(line, kind) => { updateLineKind(line.id, kind); showNotice(`已切换为「${kind}」，材料项已更新；已归类文件保持不变`); }} onSaveElabBills={saveLineElabBills} onSaveProject={saveLineProject} budgets={projectBudgets} pendingUploads={pendingUploads.filter((task) => task.lineId === line.id)} refreshing={refreshingLineId === line.id} treasuryPulsing={treasuryPulse.includes(line.id)} openingTemplate={openingTemplateId.startsWith(`${line.id}:`)} onlineJob={onlineJob && onlineJob.lineId === line.id ? onlineJob : null} onOnlineDecide={(action) => void decideOnlineJob(action)} onDismissOnlineJob={dismissOnlineJob} onStopOnlineJob={() => void stopOnlineJob()} showNotice={showNotice} /></ErrorBoundary>) : <div className="empty-state"><Archive size={28} /><strong>{view === "active" ? "还没有进行中的票据集" : "此处暂时没有内容"}</strong>{view === "active" && <button className="create-button" onClick={() => setNewLineOpen(true)}><Plus size={16} /> 新建票据集</button>}</div>}
+      {loading && !lines.length ? <div className="empty-state"><LoaderCircle className="spin" /><span>正在读取本地材料</span></div> : error ? <div className="empty-state"><FileText /><span>{error}</span></div> : lines.length ? lines.map((line) => <ErrorBoundary key={line.id} label={`票据卡 ${line.title}`}><LineCard key={line.id} researchSignatureAvailable={Boolean(userProfiles.find((profile) => profile.id === activeProfileId)?.profile.signatureUpdated)} researchProfileId={(() => { const p = userProfiles.find((profile) => profile.id === activeProfileId)?.profile; return (p?.organization ?? "").includes("数据科学与工程学院") && `${p?.invoiceTitle ?? ""}${p?.organization ?? ""}`.includes("华东师范大学") ? activeProfileId : undefined; })()} line={line} newlyAdded={line.id === newLineId} records={records} overrides={state.requirementOverrides} formalModel={formalModel} onToggleRequirement={toggleRequirement} onRemoveMaterial={(filePath) => { removeMaterial(filePath); void refresh(); showNotice("已从系统移除该材料；磁盘文件保留，归档时清理"); }} onRefreshLine={(line) => void handleRefreshLine(line)} onRefreshRecords={() => void refresh()} onUpload={(files, requirement) => void handleUpload(line, files, requirement)} onOpenSubmit={(line) => void openSubmit(line)} onAskAi={setAskAiTarget} onArchive={(line) => void handleArchive(line)} onRestore={(line) => void handleRestore(line)} onOpenTemplate={(line, requirement) => void handleOpenTemplate(line, requirement)} onAiWrite={(line, requirement) => setTrafficNoteTarget({ line, requirement })} onOpenEvidenceSearch={(line, requirement) => setEvidenceSearchTarget({ line, requirement })} onChangeKind={(line, kind) => { updateLineKind(line.id, kind); showNotice(`已切换为「${kind}」，材料项已更新；已归类文件保持不变`); }} onRename={(line, title) => { renameLine(line.id, title); showNotice("票据集名称已更新"); }} onDelete={(line) => { setDeleteError(""); setDeleteTarget(line); }} onSaveElabBills={saveLineElabBills} onSaveProject={saveLineProject} budgets={projectBudgets} pendingUploads={pendingUploads.filter((task) => task.lineId === line.id)} refreshing={refreshingLineId === line.id} treasuryPulsing={treasuryPulse.includes(line.id) || submittedFocus === line.id} openingTemplate={openingTemplateId.startsWith(`${line.id}:`)} onlineJob={onlineJob && onlineJob.lineId === line.id ? onlineJob : null} onOnlineDecide={(action) => void decideOnlineJob(action)} onDismissOnlineJob={dismissOnlineJob} onStopOnlineJob={() => void stopOnlineJob()} showNotice={showNotice} /></ErrorBoundary>) : <div className="empty-state"><Archive size={28} /><strong>{view === "active" ? "还没有进行中的票据集" : "此处暂时没有内容"}</strong>{view === "active" && <button className="create-button" onClick={() => setNewLineOpen(true)}><Plus size={16} /> 新建票据集</button>}</div>}
     </section>
-    {newLineOpen && <NewLineDialog onClose={() => setNewLineOpen(false)} onCreate={(title, kind) => { addLine(title, kind); setNewLineOpen(false); showNotice("已创建新的票据集"); }} />}
+    {newLineOpen && <NewLineDialog onClose={() => setNewLineOpen(false)} onCreate={(title, kind) => { setNewLineId(addLine(title, kind)); setNewLineOpen(false); showNotice("已创建新的票据集"); }} />}
     {archiveTarget && <ArchiveDialog line={archiveTarget} expenses={formalModel?.expenses.filter((expense) => expense.setId === archiveTarget.id) ?? []} ready={allTreasuryBillsPosted(archiveTarget)} formalModel={formalModel} onClose={() => setArchiveTarget(null)} onArchive={() => void confirmArchive(archiveTarget)} onSplit={(expenseIds, archive) => void handleSplit(archiveTarget, expenseIds, archive)} />}
     {restoreTarget && <div className="dialog-backdrop" role="presentation" onClick={(event) => { if (event.target === event.currentTarget) setRestoreTarget(null); }}>
       <div className="dialog elab-dialog archive-dialog" role="dialog" aria-modal="true" aria-label="还原确认">
@@ -3829,7 +3877,13 @@ function App() {
     {budgetPanelOpen && <BudgetPanelDialog onClose={() => { setBudgetPanelOpen(false); void refreshBudgetStatus(); }} />}
     {dfOpen && <DfDialog showNotice={showNotice} onClose={() => { setDfOpen(false); void refreshDfStatus(); }} />}
     {laborOpen && <LaborDialog showNotice={showNotice} onClose={() => { setLaborOpen(false); void refreshLaborStatus(); }} />}
-    {aiSettingsOpen && <AiSettingsDialog settings={aiSettings} onClose={() => setAiSettingsOpen(false)} onSave={saveAiSettings} onTestSuccess={(test) => { localStorage.setItem(AI_BACKEND_TEST_KEY, JSON.stringify(test)); setAiBackendTest(test); }} />}
+    {deleteTarget && <div className="dialog-backdrop line-delete-backdrop" role="presentation" onMouseDown={() => { if (!deletingLine) setDeleteTarget(null); }}><section className="new-line-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-line-title" onMouseDown={(event) => event.stopPropagation()}><header><div><span>DELETE RECEIPT SET</span><h2 id="delete-line-title">删除「{deleteTarget.title}」？</h2></div><button type="button" className="icon-button" aria-label="关闭" disabled={deletingLine} onClick={() => setDeleteTarget(null)}><X size={18} /></button></header><p>删除后将永久删除该票据集的文件及信息，不可撤回。是否确认？</p>{deleteError && <p role="alert" className="line-delete-error">{deleteError}</p>}<footer><button type="button" className="quiet-button" disabled={deletingLine} onClick={() => setDeleteTarget(null)}>取消</button><button type="button" className="line-delete-confirm" disabled={deletingLine} onClick={() => { setDeletingLine(true); setDeleteError(""); void deleteLine(deleteTarget, async () => {
+      setDeleteTarget(null);
+      const card = Array.from(document.querySelectorAll<HTMLElement>(".line-card[data-line-id]")).find((item) => item.dataset.lineId === deleteTarget.id);
+      if (!card || window.matchMedia("(prefers-reduced-motion: reduce)").matches || typeof card.animate !== "function") return;
+      await card.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 220, easing: "ease-out", fill: "forwards" }).finished.catch(() => undefined);
+    }).then(() => { setDeleteTarget(null); showNotice("票据集已删除"); }).catch((error: unknown) => setDeleteError(error instanceof Error ? error.message : "删除失败")).finally(() => setDeletingLine(false)); }}>{deletingLine ? "删除中…" : "确认删除"}</button></footer></section></div>}
+    {aiSettingsOpen && <AiSettingsDialog settings={aiSettings} onClose={() => setAiSettingsOpen(false)} onSave={saveAiSettings} onTestFinished={() => void refreshAiHealth()} />}
     {printSettingsOpen && <PrintSettingsDialog summary={printerSummary} loading={printersLoading} onClose={() => setPrintSettingsOpen(false)} onSelect={savePrinterSelection} onRefresh={refreshPrinters} />}
     {submitTarget && <SubmitDialog line={submitTarget} userSettings={userSettings} records={records} printLog={printLog} unconfirmedPrintHashes={unconfirmedPrintHashes} onPrintConfirm={handlePrintConfirm} printerSummary={printerSummary} formalModel={formalModel} applicantName={userProfiles.find((profile) => profile.id === activeProfileId)?.profile.chineseName.trim() ?? ""} employeeId={userProfiles.find((profile) => profile.id === activeProfileId)?.profile.employeeId.trim() ?? ""} homeCity={userProfiles.find((profile) => profile.id === activeProfileId)?.profile.homeCity.trim() ?? ""} onClose={() => setSubmitTarget(null)} onPrint={handlePrint} onManualSubmit={handleManualSubmit} onSaveDelivery={saveLineDelivery} onSaveProject={saveLineProject} onSplitLine={(line, expenseIds) => splitLine(line, expenseIds, false)} onOnlineSubmitted={(lineId, jobId, title) => { setOnlineJob({ lineId, jobId, title: title ?? submitTarget.title, state: "running", step: "", progress: 0, billNo: "", error: "", startedAt: Date.now(), logTail: [] }); showNotice("线上递交已启动，卡片将全程显示进度"); }} />}
     {ruleLibraryOpen && <Suspense fallback={null}><RuleLibraryDialog onClose={() => setRuleLibraryOpen(false)} exchangeRates={formalModel?.exchangeRates} onUpdateExchangeRates={(rates) => { updateExchangeRates(rates); showNotice(`已保存 ${rates.length} 个手动汇率；未锁定汇率的费用已同步补齐`); }} onRefreshExchangeRates={async () => { const count = await refreshExchangeRates(); showNotice(`已在线更新 ${count} 个汇率缓存；未锁定汇率的费用已同步补齐`); return count; }} /></Suspense>}
